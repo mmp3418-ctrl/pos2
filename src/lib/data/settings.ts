@@ -1,0 +1,316 @@
+import type { AppDb } from "@/lib/data/db";
+import { readOfflineStoreSettings } from "@/lib/offline-db";
+import {
+  DEFAULT_ENABLED_ROUTES,
+  resolveEnabledRoutes,
+  type EnabledRoutes,
+} from "@/lib/settings/enabled-routes";
+import {
+  SETTINGS_COLUMN_ALIASES,
+  localSettingsOverlay,
+  readLocalSettings,
+} from "@/lib/settings/local-store";
+import {
+  DEFAULT_STORE_OPTIONS,
+  normalizeStoreOptions,
+  validateStoreOptions,
+  withOptionAliases,
+  type StoreOptions,
+} from "@/lib/settings/options";
+import {
+  loadLocalSetupFlag,
+  parseSetupFlag,
+  resolveSetupCompleted,
+} from "@/lib/setup/state";
+import {
+  DEFAULT_COLOR_MODE,
+  DEFAULT_STORE_THEME,
+  isAccentHex,
+  isColorMode,
+  type ColorMode,
+  isThemePalette,
+  resolveStoreTheme,
+  type ThemePalette,
+} from "@/lib/settings/theme";
+
+export type DiscountMode = "percent" | "amount";
+
+export type LiveStoreSettings = StoreOptions & {
+  setup_completed: boolean;
+  setup_tracked: boolean;
+  color_mode: ColorMode;
+  /** Whether the database stores color_mode for every device. */
+  color_mode_shared?: boolean;
+  id: string | boolean;
+  store_name: string;
+  logo_url: string | null;
+  currency_code: string;
+  locale: string;
+  timezone: string;
+  phone: string | null;
+  address: string | null;
+  tax_rate: number;
+  receipt_header: string | null;
+  receipt_footer: string | null;
+  auto_print_receipt: boolean;
+  default_discount_type: DiscountMode;
+  low_stock_threshold: number;
+  barcode_prefix: string;
+  invoice_prefix: string;
+  invoice_header: string | null;
+  invoice_footer: string | null;
+  show_discount_on_invoice: boolean;
+  show_tax_on_invoice: boolean;
+  session_lock_minutes: number;
+  enabled_routes: EnabledRoutes;
+  theme_palette: ThemePalette;
+  theme_accent: string;
+};
+
+export const DEFAULT_STORE_SETTINGS: LiveStoreSettings = {
+  ...DEFAULT_STORE_OPTIONS,
+  setup_completed: true,
+  setup_tracked: false,
+  color_mode: DEFAULT_COLOR_MODE,
+  id: true,
+  store_name: "متجر المنظومة",
+  logo_url: null,
+  currency_code: "LYD",
+  locale: "ar-LY",
+  timezone: "Africa/Tripoli",
+  phone: null,
+  address: null,
+  tax_rate: 0,
+  receipt_header: null,
+  receipt_footer: null,
+  auto_print_receipt: true,
+  default_discount_type: "amount",
+  low_stock_threshold: 5,
+  barcode_prefix: "200",
+  invoice_prefix: "INV-",
+  invoice_header: null,
+  invoice_footer: null,
+  show_discount_on_invoice: true,
+  show_tax_on_invoice: false,
+  session_lock_minutes: 0,
+  enabled_routes: DEFAULT_ENABLED_ROUTES,
+  theme_palette: DEFAULT_STORE_THEME.theme_palette,
+  theme_accent: DEFAULT_STORE_THEME.theme_accent,
+};
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function asNumber(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+
+  return fallback;
+}
+
+function asBoolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function asDiscountMode(value: unknown): DiscountMode {
+  return value === "percent" || value === "percentage" ? "percent" : "amount";
+}
+
+/** Fills fields that older cached settings do not carry. */
+export function withSettingsDefaults(settings: LiveStoreSettings): LiveStoreSettings {
+  return {
+    ...DEFAULT_STORE_SETTINGS,
+    ...settings,
+    ...normalizeStoreOptions(settings),
+    color_mode: isColorMode(settings.color_mode) ? settings.color_mode : DEFAULT_COLOR_MODE,
+  };
+}
+
+export function mapSettingsRow(source: Record<string, unknown>): LiveStoreSettings {
+  // Only migration 018 adds this column, together with the setup functions.
+  const tracked =
+    parseSetupFlag(source.setup_completed) !== null && "setup_recreate_admin" in source;
+  const row: Record<string, unknown> = { ...source };
+  for (const [key, alias] of Object.entries(SETTINGS_COLUMN_ALIASES)) {
+    if (!(key in row) && alias in row) {
+      row[key] = row[alias];
+    }
+  }
+  const overlay = localSettingsOverlay(source, readLocalSettings());
+  Object.assign(row, overlay);
+
+  const rawTaxRate = asNumber(row.tax_rate, 0);
+  const taxRate = rawTaxRate > 1 ? rawTaxRate / 100 : rawTaxRate;
+  const showTax = asBoolean(row.show_tax_on_invoice, false);
+  const options = normalizeStoreOptions(withOptionAliases(row), {
+    ...DEFAULT_STORE_OPTIONS,
+    tax_enabled: taxRate > 0 && showTax,
+  });
+
+  return {
+    ...options,
+    setup_completed: resolveSetupCompleted(row.setup_completed, null),
+    setup_tracked: tracked,
+    color_mode: isColorMode(row.color_mode) ? row.color_mode : DEFAULT_COLOR_MODE,
+    color_mode_shared: isColorMode(source.color_mode),
+    id: typeof row.id === "string" || typeof row.id === "boolean" ? row.id : true,
+    store_name:
+      asString(row.store_name)?.trim() ||
+      asString(row.name)?.trim() ||
+      DEFAULT_STORE_SETTINGS.store_name,
+    logo_url: asString(row.logo_url),
+    currency_code:
+      asString(row.currency_code)?.trim() ||
+      asString(row.currency)?.trim() ||
+      DEFAULT_STORE_SETTINGS.currency_code,
+    locale: asString(row.locale)?.trim() || DEFAULT_STORE_SETTINGS.locale,
+    timezone: asString(row.timezone)?.trim() || DEFAULT_STORE_SETTINGS.timezone,
+    phone: asString(row.phone),
+    address: asString(row.address),
+    tax_rate: taxRate,
+    receipt_header: asString(row.receipt_header),
+    receipt_footer: asString(row.receipt_footer),
+    auto_print_receipt: asBoolean(row.auto_print_receipt, true),
+    default_discount_type: asDiscountMode(row.default_discount_type),
+    low_stock_threshold: asNumber(row.low_stock_threshold, 5),
+    barcode_prefix: asString(row.barcode_prefix)?.trim() || "200",
+    invoice_prefix: asString(row.invoice_prefix)?.trim() || "INV-",
+    invoice_header: asString(row.invoice_header),
+    invoice_footer: asString(row.invoice_footer),
+    show_discount_on_invoice: asBoolean(row.show_discount_on_invoice, true),
+    show_tax_on_invoice: showTax,
+    session_lock_minutes: Math.max(0, Math.floor(asNumber(row.session_lock_minutes, 0))),
+    enabled_routes: resolveEnabledRoutes(row.enabled_routes),
+    ...resolveStoreTheme(row.theme_palette, row.theme_accent),
+  };
+}
+
+export async function loadStoreSettings(db: AppDb): Promise<LiveStoreSettings> {
+  const result = await db.from("store_settings").select("*").limit(1).maybeSingle();
+
+  if (!result.error && result.data) {
+    return mapSettingsRow(result.data as unknown as Record<string, unknown>);
+  }
+  if (result.error) {
+    console.warn("store settings read failed", result.error.message);
+    const cached = await readOfflineStoreSettings<LiveStoreSettings>();
+    if (cached?.store_name) {
+      return withSettingsDefaults({ ...cached, ...localSettingsOverlay(cached, readLocalSettings()) });
+    }
+  }
+
+  return {
+    ...mapSettingsRow(readLocalSettings()?.settings ?? {}),
+    setup_completed: resolveSetupCompleted(undefined, loadLocalSetupFlag()),
+    setup_tracked: false,
+  };
+}
+
+type Row = Record<string, unknown>;
+
+/** Returns null when the database cannot be read. */
+export async function readSettingsRow(db: AppDb): Promise<Row | null> {
+  const result = await db.from("store_settings").select("*").limit(1).maybeSingle();
+  return result.error || !result.data ? null : (result.data as unknown as Row);
+}
+
+export type StoreSettingsUpdate = Partial<StoreOptions> & {
+  setup_completed?: boolean;
+  color_mode?: ColorMode;
+  store_name?: string;
+  logo_url?: string | null;
+  phone?: string | null;
+  address?: string | null;
+  currency_code?: string;
+  locale?: string;
+  timezone?: string;
+  tax_rate?: number;
+  receipt_header?: string | null;
+  receipt_footer?: string | null;
+  auto_print_receipt?: boolean;
+  default_discount_type?: DiscountMode;
+  low_stock_threshold?: number;
+  barcode_prefix?: string;
+  invoice_prefix?: string;
+  invoice_header?: string | null;
+  invoice_footer?: string | null;
+  show_discount_on_invoice?: boolean;
+  show_tax_on_invoice?: boolean;
+  session_lock_minutes?: number;
+  enabled_routes?: EnabledRoutes;
+  theme_palette?: ThemePalette;
+  theme_accent?: string;
+};
+
+/** Returns a message for the first invalid value, or null. */
+export function validateStoreSettings(payload: StoreSettingsUpdate): string | null {
+  const name = payload.store_name?.trim();
+  if (payload.store_name !== undefined && !name) {
+    return "أدخل اسم المتجر.";
+  }
+
+  if (
+    payload.currency_code !== undefined &&
+    !/^[A-Z]{3}$/.test(payload.currency_code)
+  ) {
+    return "رمز العملة يجب أن يكون ثلاثة أحرف لاتينية.";
+  }
+
+  if (
+    payload.tax_rate !== undefined &&
+    (!Number.isFinite(payload.tax_rate) || payload.tax_rate < 0 || payload.tax_rate > 1)
+  ) {
+    return "نسبة الضريبة يجب أن تكون بين 0 و 1.";
+  }
+
+  if (
+    payload.low_stock_threshold !== undefined &&
+    (!Number.isFinite(payload.low_stock_threshold) || payload.low_stock_threshold < 0)
+  ) {
+    return "حد المخزون المنخفض يجب أن يكون صفرًا أو أكثر.";
+  }
+
+  if (
+    payload.barcode_prefix !== undefined &&
+    !/^[0-9A-Z]{1,8}$/.test(payload.barcode_prefix)
+  ) {
+    return "بادئة الباركود يجب أن تكون أرقامًا أو حروفًا لاتينية قصيرة.";
+  }
+
+  if (
+    payload.invoice_prefix !== undefined &&
+    !/^[A-Z0-9-]{1,12}$/.test(payload.invoice_prefix)
+  ) {
+    return "بادئة رقم الفاتورة يجب أن تكون حروفًا أو أرقامًا قصيرة.";
+  }
+
+  if (
+    payload.session_lock_minutes !== undefined &&
+    (!Number.isFinite(payload.session_lock_minutes) ||
+      payload.session_lock_minutes < 0 ||
+      payload.session_lock_minutes > 240)
+  ) {
+    return "مهلة قفل الشاشة يجب أن تكون بين 0 و 240 دقيقة.";
+  }
+
+  if (payload.theme_palette !== undefined && !isThemePalette(payload.theme_palette)) {
+    return "اختر لون واجهة صالحًا.";
+  }
+
+  if (
+    payload.theme_palette === "custom" &&
+    payload.theme_accent !== undefined &&
+    !isAccentHex(payload.theme_accent)
+  ) {
+    return "أدخل لونًا مخصصًا بصيغة #RRGGBB.";
+  }
+
+  return validateStoreOptions(payload);
+}

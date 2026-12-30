@@ -1,0 +1,67 @@
+import { reportConnectivity } from "@/lib/offline/connectivity";
+import { isNetworkCheckoutFailure } from "@/lib/pos/checkout-network";
+
+export type RemoteError = { code?: string; message?: string; details?: string | null };
+export type RemoteResponse<T = unknown> = { data: T | null; error: RemoteError | null; status: number };
+
+const TIMEOUT_MS = 15_000;
+
+export const deadline = () => AbortSignal.timeout(TIMEOUT_MS);
+
+export function isTransient({ error, status }: RemoteResponse): boolean {
+  if (!error) {
+    return false;
+  }
+  if (status === 0 || status === 408 || status === 429 || status >= 500) {
+    return true;
+  }
+  // Serialization failures, deadlocks and lock timeouts.
+  return ["40001", "40P01", "55P03", "57014"].includes(error.code ?? "") ||
+    (!error.code && (isNetworkCheckoutFailure(error.message) || /abort/i.test(error.message ?? "")));
+}
+
+/** Whether the database may have applied a request that ended this way. */
+export function mayHaveApplied(response: RemoteResponse): boolean {
+  return isTransient(response) && response.status !== 429 && !["40001", "40P01", "55P03", "57014"].includes(response.error?.code ?? "");
+}
+
+export function isMissingFunction({ error }: RemoteResponse): boolean {
+  return error?.code === "PGRST202";
+}
+
+export function isMissingTable({ error }: RemoteResponse): boolean {
+  return error?.code === "PGRST205" || error?.code === "42P01";
+}
+
+export function observe<T extends RemoteResponse>(response: T): T {
+  if (response.error && response.status === 0) {
+    reportConnectivity(false);
+  } else if (response.status > 0 && response.status < 500) {
+    reportConnectivity(true);
+  }
+  return response;
+}
+
+/** A message safe to show; business rules in the database raise Arabic text. */
+export function describeRemoteError(error: RemoteError | null, fallback: string): string {
+  const message = (error?.message ?? "").replace(/^.*ERROR:\s*/i, "").trim();
+  if (/[\u0600-\u06FF]/.test(message)) {
+    return message;
+  }
+  switch (error?.code) {
+    case "23505":
+      return /barcode/i.test(`${message} ${error?.details ?? ""}`) ? "هذا الباركود مستخدم لصنف آخر." : "السجل موجود مسبقًا في قاعدة البيانات.";
+    case "23503":
+      return "سجل مرتبط بهذه العملية غير موجود في قاعدة البيانات.";
+    case "23514":
+    case "23502":
+    case "22P02":
+      return "بيانات العملية لا تطابق قواعد قاعدة البيانات.";
+    case "42501":
+      return "ليست لديك صلاحية تنفيذ هذه العملية في قاعدة البيانات.";
+    case "PGRST202":
+      return "هذه العملية غير متاحة في قاعدة البيانات. يلزم تحديثها (021).";
+    default:
+      return fallback;
+  }
+}
