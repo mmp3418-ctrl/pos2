@@ -2,6 +2,7 @@ import { clearPosSession, readPosSession, savePosSession } from "@/lib/auth/pos-
 import type { PosUser } from "@/lib/auth/pos-user";
 import { clearSessionCache } from "@/lib/cache/session-cache";
 import { authenticatePosUser } from "@/lib/data/pos-users";
+import { isInstanceWorker } from "@/lib/instance";
 import { clearCachedShells } from "@/lib/offline-db";
 import { createClient } from "@/lib/supabase/client";
 
@@ -31,7 +32,10 @@ export async function signOut(): Promise<void> {
     }
   }
   await clearPosSession();
-  navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_SHELLS" });
+  const worker = navigator.serviceWorker?.controller;
+  if (isInstanceWorker(worker)) {
+    worker.postMessage({ type: "CLEAR_SHELLS" });
+  }
 }
 
 /** A full page load drops routes prefetched for the previous account. */

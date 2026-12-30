@@ -55,6 +55,7 @@ src/lib/money.ts                     تحويل المبالغ بوحدات صغ
 src/lib/math.ts                      تقريب وجمع مالي صحيح والتحقق قبل الإرسال
 src/lib/hardware                     الطابعات والدرج وقارئ الباركود
 src/lib/supabase                     عملاء المتصفح والخادم
+src/lib/instance.ts                  مفتاح النسخة لعزل تخزين المتصفح
 src/lib/utils.ts                     تنسيق العملة والتاريخ وتطبيع الباركود
 src/types/database.ts                أنواع الجداول ودوال البيع والمرتجع والتحصيل
 src/middleware.ts                    حماية المسارات وتحديث جلسة Supabase
@@ -100,7 +101,14 @@ copy .env.example .env.local
 ```env
 NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your-anon-key
+NEXT_PUBLIC_INSTANCE_ID=your-instance-id
 ```
+
+`NEXT_PUBLIC_INSTANCE_ID` اختياري ويميز تخزين المتصفح لهذه النسخة. تُثبَّت قيم `NEXT_PUBLIC_*` وقت البناء، فأعد تنفيذ `npm run build` بعد تغييرها.
+
+يقبل `NEXT_PUBLIC_SUPABASE_ANON_KEY` مفاتيح `sb_publishable_` ومفاتيح `anon` القديمة. عند غيابه يُستخدم `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` ثم `SUPABASE_ANON_KEY`، وعند غياب الرابط يُستخدم `SUPABASE_URL`. تُقرأ البدائل في `next.config.ts` وقت البناء وتصل إلى المتصفح. يتوقف البناء إذا وُضع مفتاح `sb_secret_` أو `service_role` في أحدها.
+
+رسالة «الاتصال بقاعدة البيانات غير مُعدّ بعد» في `/login` تعني أن الرابط أو المفتاح كان غائبًا وقت البناء، ويذكر سجل البناء اسم المتغير الناقص. ملف `.env.local` لا يُرفع إلى Git، فأضف المتغيرين في إعدادات الاستضافة ثم أعد البناء.
 
 لا يحتاج التطبيق إلى مفتاح `SUPABASE_SERVICE_ROLE_KEY`.
 
@@ -182,7 +190,7 @@ npm run dev
 ## المصادقة والمسارات
 
 - المستخدم غير المسجّل يُحوَّل إلى `/login`.
-- الدخول باسم المستخدم وكلمة المرور فقط. تُحفظ الجلسة في `sessionStorage` وIndexedDB، وتُنسخ إلى ملف تعريف الارتباط `manzuma_pos` لتوجيه المسارات على الخادم.
+- الدخول باسم المستخدم وكلمة المرور فقط. تُحفظ الجلسة في `sessionStorage` وIndexedDB، وتُنسخ إلى ملف تعريف الارتباط `<instanceKey>.manzuma_pos` لتوجيه المسارات على الخادم.
 - بعد الدخول يجلب التطبيق الإعدادات والمستخدمين وبيانات الأقسام المسموحة للحساب من قاعدة البيانات ويحفظها في IndexedDB، ثم يُوجَّه الكاشير إلى `/pos` والمدير إلى `/`.
 - الحساب غير النشط يُمنع من الدخول.
 - مسارات `/purchases` و`/reports` وإدارة المستخدمين للمدير فقط. صلاحيات الكاشير (`pos` و`products` و`sales` و`customers` و`expenses` و`settings`) تحدد الأقسام الظاهرة له في الواجهة.
@@ -305,7 +313,8 @@ npm run dev
 ## العمل دون اتصال والمزامنة
 
 - عامل الخدمة `public/sw.js` يخزّن `/login` و`/setup`، وبعد تسجيل الدخول يخزّن كل صفحات لوحة التحكم المسموحة للحساب مع ملفات JavaScript وCSS والخطوط. يحتاج إلى HTTPS أو `localhost`. تُمسح الصفحات المحمية من الذاكرة عند تسجيل الخروج.
-- قاعدة IndexedDB باسم `manzuma-offline` تضم `store_settings` و`pos_users` و`products` و`categories` و`shifts` و`sales` و`sale_items` و`sale_refunds` و`sale_refund_items` و`customers` و`payments` و`expenses` و`stock_movements` و`suppliers` و`sync_queue`. تُملأ بعد الدخول وتتجدد عند القراءة المتصلة كل 30 ثانية على الأكثر، وتخص الحساب المسجّل وحده.
+- يشتق `src/lib/instance.ts` المفتاح `instanceKey` من `NEXT_PUBLIC_INSTANCE_ID` ومعرّف مشروع Supabase. يسبق المفتاح اسم IndexedDB ومفاتيح `localStorage` و`sessionStorage` وذاكرة عامل الخدمة وملفات تعريف الارتباط. يُسجَّل عامل الخدمة بالرابط `/sw.js?instance=<instanceKey>`.
+- قاعدة IndexedDB باسم `<instanceKey>:manzuma-offline` تضم `store_settings` و`pos_users` و`products` و`categories` و`shifts` و`sales` و`sale_items` و`sale_refunds` و`sale_refund_items` و`customers` و`payments` و`expenses` و`stock_movements` و`suppliers` و`sync_queue`. تُملأ بعد الدخول وتتجدد عند القراءة المتصلة كل 30 ثانية على الأكثر، وتخص الحساب المسجّل وحده.
 - تقرأ الصفحات من النسخة المحلية عبر `readerFor`. كل كتابة تُطبَّق محليًا وتُضاف إلى `sync_queue` في معاملة واحدة عبر `submitOperation`. عند الاتصال ينتظر التطبيق رد القاعدة حتى 8 ثوانٍ، فإن رفضتها أُلغي أثرها المحلي وظهر الخطأ.
 - يُرسل الطابور من الأقدم إلى الأحدث عند عودة الاتصال وعند التركيز على النافذة وكل 20 ثانية، ومن تبويب واحد في كل مرة. الحالات: `pending` و`syncing` و`synced` و`failed` و`conflict`.
 - انقطاع الشبكة يوقف الإرسال ويبقي العمليات معلّقة. العملية المرفوضة توقف ما يعتمد عليها فقط. يرسل كل حساب عملياته، ويستطيع المدير إرسال عمليات الجميع.
@@ -329,6 +338,7 @@ npm run dev
 - قبل الترحيل 021 تُستخدم الدوال القديمة. إذا انقطع إرسال بيع أو مرتجع أو تحصيل أو تسوية في منتصفه تتوقف العملية للمراجعة اليدوية منعًا للتكرار.
 - عند إرسال المدير عملية سجّلها كاشير تُنسب العملية في القاعدة إلى المدير.
 - مسح بيانات المتصفح يحذف العمليات غير المتزامنة.
+- تغيير `NEXT_PUBLIC_INSTANCE_ID` أو مشروع Supabase يبدأ بتخزين محلي فارغ، فزامن العمليات المعلّقة قبله. بيانات النسخ الأخرى على العنوان نفسه لا تُقرأ ولا تُحذف.
 - إذا تعذّر استخدام IndexedDB أو لم تُجلب البيانات بعد، يعمل التطبيق مع القاعدة مباشرة.
 
 - النسخة الاحتياطية محدودة بـ 50,000 صف لكل جدول، ولا توجد استعادة تلقائية لملف JSON.

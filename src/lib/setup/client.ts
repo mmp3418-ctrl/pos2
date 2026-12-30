@@ -3,6 +3,7 @@ import { readPosSession } from "@/lib/auth/pos-session";
 import { clearSessionCache, wipeSessionCache } from "@/lib/cache/session-cache";
 import { isMissingFunction } from "@/lib/data/pos-users";
 import { saveStoreAndAdminDualWrite } from "@/lib/dual-write-settings";
+import { clearInstanceStorage, isInstanceScoped } from "@/lib/instance";
 import { clearCachedShells, clearOfflineDb } from "@/lib/offline-db";
 import type { SetupAccess } from "@/lib/setup/access";
 import type { ResetResponse, SetupResult } from "@/lib/setup/contract";
@@ -104,10 +105,10 @@ export async function clearDeviceDataAndRestart(needsSetup: boolean): Promise<vo
   await signOut();
   wipeSessionCache();
   await clearOfflineDb();
-  window.localStorage.clear();
+  clearInstanceStorage(window.localStorage);
   if ("caches" in window) {
     const keys = await caches.keys();
-    await Promise.all(keys.map((key) => caches.delete(key)));
+    await Promise.all(keys.filter(isInstanceScoped).map((key) => caches.delete(key)));
   }
   markLocalSetupFlag(!needsSetup);
   window.location.replace(needsSetup ? SETUP_PATH : "/login");

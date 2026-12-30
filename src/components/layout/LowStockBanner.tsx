@@ -1,5 +1,6 @@
 "use client";
 
+import { instanceScoped } from "@/lib/instance";
 import { useCallback, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -11,7 +12,7 @@ import { enabledRoutesOf, isPathEnabled } from "@/lib/settings/enabled-routes";
 import { createClient } from "@/lib/supabase/client";
 import { useAppSync, useDomainSync } from "@/providers/AppSyncProvider";
 
-const DISMISS_KEY = "manzuma.low-stock-dismissed";
+const DISMISS_KEY = instanceScoped("manzuma.low-stock-dismissed");
 
 function readDismissed(): number | null {
   const raw = window.sessionStorage.getItem(DISMISS_KEY);

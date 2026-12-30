@@ -1,10 +1,11 @@
+import { instanceScoped } from "@/lib/instance";
 import { OFFLINE_STORES, canUseIdb, offlineWritesFrozen, openOfflineDb } from "@/lib/offline-db";
 import type { SyncItem } from "@/lib/offline/operations";
 import { inOrder } from "@/lib/offline/queue";
 import { MIRRORED_TABLES, emptyTables, type MirroredTable, type Row, type Tables } from "@/lib/offline/tables";
 
 export const SYNC_QUEUE_EVENT = "manzuma.sync-queue.changed";
-const CHANNEL = "manzuma-sync-queue";
+const CHANNEL = instanceScoped("manzuma-sync-queue");
 
 export type MirrorMeta = {
   owner: string | null;

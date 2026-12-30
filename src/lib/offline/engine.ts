@@ -1,4 +1,5 @@
 import { readPosSession } from "@/lib/auth/pos-session";
+import { instanceScoped } from "@/lib/instance";
 import { isBrowserOffline } from "@/lib/offline/connectivity";
 import { revertEffect } from "@/lib/offline/effects";
 import { claimMirror, ensureMirror, invalidateMirror, refreshMirror, remapIds } from "@/lib/offline/mirror";
@@ -15,7 +16,7 @@ import { domainsForMutation } from "@/lib/sync/domains";
 const WAIT_MS = 8000;
 const KEEP_SYNCED = 30;
 const KEEP_IDS = 1000;
-const LOCK = "manzuma-sync-flush";
+const LOCK = instanceScoped("manzuma-sync-flush");
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const now = () => new Date().toISOString();

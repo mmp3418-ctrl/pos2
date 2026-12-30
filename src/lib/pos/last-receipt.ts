@@ -1,7 +1,8 @@
 import { idbGet, idbSet, IDB_KEYS } from "@/lib/cache/idb";
+import { instanceScoped } from "@/lib/instance";
 import type { CompletedReceipt, PosStore } from "@/lib/pos/types";
 
-const STORAGE_KEY = "manzuma.pos.last-receipt.v1";
+const STORAGE_KEY = instanceScoped("manzuma.pos.last-receipt.v1");
 
 export type LastReceiptRecord = {
   receipt: CompletedReceipt;

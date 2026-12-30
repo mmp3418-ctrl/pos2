@@ -1,6 +1,7 @@
+import { instanceScoped } from "@/lib/instance";
 import { MIRRORED_TABLES } from "@/lib/offline/tables";
 
-const DB_NAME = "manzuma-offline";
+const DB_NAME = instanceScoped("manzuma-offline");
 const DB_VERSION = 3;
 
 export const OFFLINE_STORES = {

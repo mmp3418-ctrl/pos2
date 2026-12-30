@@ -1,6 +1,8 @@
-const SHELL_KEY = "manzuma.shell.v1";
-const SHELL_COOKIE = "manzuma_shell";
-const MODULE_PREFIX = "manzuma.module.v1.";
+import { instanceCookie, instanceScoped, clearInstanceStorage } from "@/lib/instance";
+
+const SHELL_KEY = instanceScoped("manzuma.shell.v1");
+const SHELL_COOKIE = instanceCookie("manzuma_shell");
+const MODULE_PREFIX = instanceScoped("manzuma.module.v1.");
 
 const snapshotMemo = new Map<string, { raw: string; value: unknown }>();
 let cacheFrozen = false;
@@ -19,7 +21,7 @@ export function wipeSessionCache(): void {
   clearShellCookie();
   snapshotMemo.clear();
   cacheFrozen = true;
-  window.sessionStorage.clear();
+  clearInstanceStorage(window.sessionStorage);
 }
 
 function readRaw(key: string): string {
@@ -30,7 +32,8 @@ function readRaw(key: string): string {
   return window.sessionStorage.getItem(key) ?? "";
 }
 
-export function readSessionCache<T>(key: string): T | null {
+export function readSessionCache<T>(rawKey: string): T | null {
+  const key = instanceScoped(rawKey);
   const raw = readRaw(key);
   const memo = snapshotMemo.get(key);
   if (memo && memo.raw === raw) {
@@ -52,7 +55,8 @@ export function readSessionCache<T>(key: string): T | null {
   }
 }
 
-export function writeSessionCache(key: string, value: unknown): void {
+export function writeSessionCache(rawKey: string, value: unknown): void {
+  const key = instanceScoped(rawKey);
   if (!canUseSessionStorage()) {
     return;
   }

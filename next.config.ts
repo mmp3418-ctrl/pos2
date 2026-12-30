@@ -1,7 +1,12 @@
 import type { NextConfig } from "next";
+import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants";
+
+import { resolveSupabaseEnv } from "./src/lib/env";
+
+const supabaseEnv = resolveSupabaseEnv(process.env);
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  env: supabaseEnv.vars,
   cacheComponents: true,
   partialPrefetching: true,
   async headers() {
@@ -25,4 +30,11 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default function config(phase: string): NextConfig {
+  if (supabaseEnv.missing.length > 0 && (phase === PHASE_PRODUCTION_BUILD || phase === PHASE_DEVELOPMENT_SERVER)) {
+    console.warn(
+      `Missing ${supabaseEnv.missing.join(" and ")}. Sign-in stays disabled until these are set in .env.local or the hosting environment and the app is rebuilt.`,
+    );
+  }
+  return nextConfig;
+}

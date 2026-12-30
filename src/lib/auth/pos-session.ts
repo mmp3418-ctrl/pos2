@@ -6,9 +6,10 @@ import {
   type PosUser,
 } from "@/lib/auth/pos-user";
 import { clearSessionCache } from "@/lib/cache/session-cache";
+import { instanceScoped } from "@/lib/instance";
 import { clearCachedShells, kvGet, kvSet } from "@/lib/offline-db";
 
-const STORAGE_KEY = "manzuma.pos-session.v1";
+const STORAGE_KEY = instanceScoped("manzuma.pos-session.v1");
 const IDB_KEY = "auth.session";
 const COOKIE_MAX_AGE = 60 * 60 * 24 * 30;
 

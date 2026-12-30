@@ -1,3 +1,5 @@
+import { instanceScoped } from "@/lib/instance";
+
 export const THEME_PALETTES = [
   "slate",
   "emerald",
@@ -22,10 +24,10 @@ export const COLOR_MODES = ["light", "dark", "system"] as const;
 export type ColorMode = (typeof COLOR_MODES)[number];
 export type ResolvedColorMode = "light" | "dark";
 
-export const THEME_STORAGE_KEY = "manzuma.theme.v1";
-export const THEME_OVERRIDE_KEY = "manzuma.theme.override.v1";
+export const THEME_STORAGE_KEY = instanceScoped("manzuma.theme.v1");
+export const THEME_OVERRIDE_KEY = instanceScoped("manzuma.theme.override.v1");
 export const THEME_EVENT = "manzuma.theme.changed";
-export const COLOR_MODE_STORAGE_KEY = "manzuma.color-mode.v1";
+export const COLOR_MODE_STORAGE_KEY = instanceScoped("manzuma.color-mode.v1");
 export const COLOR_MODE_EVENT = "manzuma.color-mode.changed";
 export const DEFAULT_COLOR_MODE: ColorMode = "light";
 
@@ -167,7 +169,7 @@ export function saveLocalColorMode(mode: ColorMode): void {
   window.dispatchEvent(new Event(COLOR_MODE_EVENT));
 }
 
-const STORE_COLOR_MODE_KEY = "manzuma.store-color-mode.v1";
+const STORE_COLOR_MODE_KEY = instanceScoped("manzuma.store-color-mode.v1");
 
 /** Applies each change of the store-wide mode once, keeping a personal choice made since. */
 export function adoptStoreColorMode(mode: ColorMode): void {

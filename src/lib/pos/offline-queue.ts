@@ -1,9 +1,10 @@
 import { idbGet, idbSet, IDB_KEYS } from "@/lib/cache/idb";
+import { instanceScoped } from "@/lib/instance";
 import { readOfflineSalesQueue } from "@/lib/offline-db";
 import type { CartItem, CompletedReceipt, InvoiceIdentitySnapshot } from "@/lib/pos/types";
 import type { CompleteSaleInstantArgs, PaymentMethod } from "@/types/database";
 
-const STORAGE_KEY = "manzuma.pos.offline-sales.v1";
+const STORAGE_KEY = instanceScoped("manzuma.pos.offline-sales.v1");
 export const OFFLINE_QUEUE_EVENT = "manzuma.pos.offline-sales.changed";
 
 export type OfflineSaleStatus = "pending" | "syncing" | "failed" | "synced";

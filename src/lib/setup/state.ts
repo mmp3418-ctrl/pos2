@@ -1,8 +1,9 @@
+import { instanceCookie, instanceScoped } from "@/lib/instance";
 import { kvGet, kvSet } from "@/lib/offline-db";
 
 export const SETUP_PATH = "/setup";
-export const SETUP_COOKIE = "manzuma_setup";
-const SETUP_STORAGE_KEY = "manzuma.setup-completed.v1";
+export const SETUP_COOKIE = instanceCookie("manzuma_setup");
+const SETUP_STORAGE_KEY = instanceScoped("manzuma.setup-completed.v1");
 const SETUP_IDB_KEY = "setup.completed";
 
 export function parseSetupFlag(value: unknown): boolean | null {

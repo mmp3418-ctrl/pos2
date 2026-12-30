@@ -1,3 +1,4 @@
+import { instanceScoped } from "@/lib/instance";
 import { kvGet, kvSet } from "@/lib/offline-db";
 
 export type SettingsPatch = Record<string, unknown>;
@@ -21,7 +22,7 @@ export type LocalSettingsRecord = {
 };
 
 export const LOCAL_SETTINGS_EVENT = "manzuma.local-settings.changed";
-const STORAGE_KEY = "manzuma.store-settings.v1";
+const STORAGE_KEY = instanceScoped("manzuma.store-settings.v1");
 // Outside the "module." prefix so clearing caches keeps unsynced changes.
 const IDB_KEY = "settings.dual-write";
 
@@ -109,7 +110,7 @@ export async function writeLocalSettings(record: LocalSettingsRecord): Promise<v
   }
 }
 
-const LEGACY_OVERRIDES_KEY = "manzuma.store-overrides.v1";
+const LEGACY_OVERRIDES_KEY = instanceScoped("manzuma.store-overrides.v1");
 
 /** Keeps settings earlier versions held on the device, for columns the database lacks. */
 async function adoptLegacyOverrides(): Promise<LocalSettingsRecord | null> {
@@ -127,7 +128,7 @@ async function adoptLegacyOverrides(): Promise<LocalSettingsRecord | null> {
     if (typeof settings.logo_url === "string" && settings.logo_url.startsWith("data:")) {
       delete settings.logo_url;
     }
-    const completed = window.localStorage.getItem("manzuma.setup-completed.v1") === "1";
+    const completed = window.localStorage.getItem(instanceScoped("manzuma.setup-completed.v1")) === "1";
     const record: LocalSettingsRecord = {
       settings,
       pending: {},

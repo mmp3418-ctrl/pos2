@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 
 import { readPosSession } from "@/lib/auth/pos-session";
 import { canAccessPath } from "@/lib/auth/pos-user";
+import { SERVICE_WORKER_URL, isInstanceWorker } from "@/lib/instance";
 import { DASHBOARD_ROUTES } from "@/lib/navigation/routes";
 
 const REWARM_MS = 10 * 60_000;
@@ -12,7 +13,14 @@ let warmed: { user: string; at: number } | null = null;
 
 async function activeWorker(): Promise<ServiceWorker | null> {
   const registration = await navigator.serviceWorker.ready;
-  return registration.active ?? navigator.serviceWorker.controller;
+  const worker = registration.active ?? navigator.serviceWorker.controller;
+  if (isInstanceWorker(worker)) {
+    return worker;
+  }
+  // A worker left by another deployment is replaced once this one takes control.
+  await new Promise((resolve) => navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true }));
+  const next = navigator.serviceWorker.controller;
+  return isInstanceWorker(next) ? next : null;
 }
 
 async function warmAppShell(): Promise<void> {
@@ -47,7 +55,7 @@ export function ServiceWorkerRegister() {
       return;
     }
     navigator.serviceWorker
-      .register("/sw.js", { scope: "/", updateViaCache: "none" })
+      .register(SERVICE_WORKER_URL, { scope: "/", updateViaCache: "none" })
       .catch((error: unknown) => console.warn("service worker registration failed", error));
     window.addEventListener("online", warm);
     return () => window.removeEventListener("online", warm);

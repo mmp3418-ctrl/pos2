@@ -4,9 +4,10 @@ import {
   type HardwareRole,
   type HardwareRoleConfig,
 } from "@/lib/hardware/types";
+import { instanceScoped } from "@/lib/instance";
 
-export const HARDWARE_STORAGE_KEY = "manzuma.hardware.v1";
-export const HARDWARE_LOG_KEY = "manzuma.hardware.log.v1";
+export const HARDWARE_STORAGE_KEY = instanceScoped("manzuma.hardware.v1");
+export const HARDWARE_LOG_KEY = instanceScoped("manzuma.hardware.log.v1");
 export const HARDWARE_CHANGE_EVENT = "manzuma:hardware-change";
 
 export const DEFAULT_ROLE_CONFIG: HardwareRoleConfig = {

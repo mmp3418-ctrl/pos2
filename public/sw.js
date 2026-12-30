@@ -1,6 +1,17 @@
-const SHELL_CACHE = "manzuma-shell-v3";
-const STATIC_CACHE = "manzuma-static-v3";
-const MEDIA_CACHE = "manzuma-media-v3";
+// Registered as /sw.js?instance=<key>; see src/lib/instance.ts.
+const INSTANCE_PARAM = new URL(self.location.href).searchParams.get("instance") || "";
+const INSTANCE_KEY = /^[a-z0-9_-]{1,200}$/.test(INSTANCE_PARAM) ? INSTANCE_PARAM : "";
+const CACHE_PREFIX = `${INSTANCE_KEY}:manzuma-`;
+const SHELL_CACHE = `${CACHE_PREFIX}shell-v3`;
+const STATIC_CACHE = `${CACHE_PREFIX}static-v3`;
+const MEDIA_CACHE = `${CACHE_PREFIX}media-v3`;
+
+/** Without an instance key the worker stays passive so it never shares caches. */
+function on(type, handler) {
+  if (INSTANCE_KEY) {
+    self.addEventListener(type, handler);
+  }
+}
 const CACHES = [SHELL_CACHE, STATIC_CACHE, MEDIA_CACHE];
 const NAVIGATION_TIMEOUT_MS = 6000;
 // A stalled request must not hold back every later page.
@@ -178,20 +189,20 @@ async function media(request) {
   return response;
 }
 
-self.addEventListener("install", (event) => {
+on("install", (event) => {
   event.waitUntil(warm(PUBLIC_ROUTES).then(() => self.skipWaiting()));
 });
 
-self.addEventListener("activate", (event) => {
+on("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key.startsWith("manzuma-") && !CACHES.includes(key)).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => key.startsWith(CACHE_PREFIX) && !CACHES.includes(key)).map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });
 
-self.addEventListener("message", (event) => {
+on("message", (event) => {
   const { type, urls } = event.data || {};
   if (type === "CACHE_SHELLS") {
     const allowed = Array.isArray(urls) ? SHELL_ROUTES.filter((route) => urls.includes(route)) : SHELL_ROUTES;
@@ -208,7 +219,7 @@ self.addEventListener("message", (event) => {
   }
 });
 
-self.addEventListener("fetch", (event) => {
+on("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") {
     return;

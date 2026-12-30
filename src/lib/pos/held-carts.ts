@@ -1,9 +1,10 @@
 import { idbGet, idbSet, IDB_KEYS } from "@/lib/cache/idb";
+import { instanceScoped } from "@/lib/instance";
 import { readOfflineHeldCarts } from "@/lib/offline-db";
 import type { CartItem, HeldCart } from "@/lib/pos/types";
 import type { PaymentMethod } from "@/types/database";
 
-const STORAGE_KEY = "manzuma.pos.held-carts.v1";
+const STORAGE_KEY = instanceScoped("manzuma.pos.held-carts.v1");
 export const HELD_CARTS_EVENT = "manzuma.pos.held-carts.changed";
 const PAYMENT_METHODS: PaymentMethod[] = [
   "cash",

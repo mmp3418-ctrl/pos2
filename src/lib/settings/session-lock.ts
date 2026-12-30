@@ -1,4 +1,6 @@
-const STORAGE_KEY = "manzuma.session-lock-minutes.v1";
+import { instanceScoped } from "@/lib/instance";
+
+const STORAGE_KEY = instanceScoped("manzuma.session-lock-minutes.v1");
 export const SESSION_LOCK_EVENT = "manzuma.session-lock.changed";
 export const SESSION_LOCK_CHOICES = [0, 1, 2, 5, 10, 15, 30, 60];
 

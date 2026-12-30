@@ -1,3 +1,5 @@
+import { instanceScoped } from "@/lib/instance";
+
 export const TOGGLEABLE_ROUTES = [
   "/",
   "/pos",
@@ -13,8 +15,8 @@ export type ToggleableRoute = (typeof TOGGLEABLE_ROUTES)[number];
 
 export type EnabledRoutes = Record<ToggleableRoute, boolean>;
 
-export const ENABLED_ROUTES_STORAGE_KEY = "manzuma.enabled-routes.v1";
-export const ENABLED_ROUTES_OVERRIDE_KEY = "manzuma.enabled-routes.override.v1";
+export const ENABLED_ROUTES_STORAGE_KEY = instanceScoped("manzuma.enabled-routes.v1");
+export const ENABLED_ROUTES_OVERRIDE_KEY = instanceScoped("manzuma.enabled-routes.override.v1");
 export const ENABLED_ROUTES_EVENT = "manzuma.enabled-routes.changed";
 
 export const ROUTE_LABELS: Record<ToggleableRoute, string> = {

@@ -3,6 +3,7 @@ import { createClient as createSupabaseClient, type SupabaseClient } from "@supa
 import { readPosSession } from "@/lib/auth/pos-session";
 import { POS_SESSION_HEADER } from "@/lib/auth/pos-user";
 import { requireSupabasePublicConfig } from "@/lib/env";
+import { instanceScoped } from "@/lib/instance";
 import type { Database } from "@/types/database";
 
 let client: SupabaseClient<Database> | null = null;
@@ -24,7 +25,7 @@ export function createSyncClient(): SupabaseClient {
   if (!syncClient) {
     const { url, anonKey } = requireSupabasePublicConfig();
     syncClient = createSupabaseClient(url, anonKey, {
-      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: "manzuma-sync" },
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: instanceScoped("manzuma-sync") },
       db: { retry: false },
       global: { fetch: fetchWithSession },
     });
@@ -36,7 +37,7 @@ export function createClient(): SupabaseClient<Database> {
   if (!client) {
     const { url, anonKey } = requireSupabasePublicConfig();
     client = createSupabaseClient<Database>(url, anonKey, {
-      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: instanceScoped("manzuma") },
       global: { fetch: fetchWithSession },
     });
   }

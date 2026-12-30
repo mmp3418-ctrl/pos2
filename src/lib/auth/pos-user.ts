@@ -1,3 +1,4 @@
+import { instanceCookie } from "@/lib/instance";
 import {
   TOGGLEABLE_ROUTES,
   firstEnabledHomePath,
@@ -62,7 +63,7 @@ export type PosSession = {
   signed_in_at: string;
 };
 
-export const POS_SESSION_COOKIE = "manzuma_pos";
+export const POS_SESSION_COOKIE = instanceCookie("manzuma_pos");
 export const POS_SESSION_HEADER = "x-pos-session";
 
 export const MIN_USERNAME_LENGTH = 2;
