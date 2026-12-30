@@ -9,6 +9,7 @@ export type CatalogProduct = {
   category_id: string | null;
   name: string;
   barcode: string | null;
+  sku?: string | null;
   cost_price_minor: number;
   sale_price_minor: number;
   wholesale_price_minor: number;

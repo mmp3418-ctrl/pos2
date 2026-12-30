@@ -20,6 +20,8 @@ export async function loadOpenShift(
     .select("id, opened_at, status")
     .eq("cashier_id", userId)
     .eq("status", "open")
+    .order("opened_at", { ascending: false })
+    .limit(1)
     .maybeSingle();
 
   if (!canonical.error) {
@@ -30,12 +32,19 @@ export async function loadOpenShift(
     return { shift: null, error: "تعذر التحقق من حالة الوردية." };
   }
 
-  const fallback = await supabase
-    .from("shifts")
-    .select("id, opened_at, status")
-    .eq("user_id", userId)
-    .eq("status", "open")
-    .maybeSingle();
+  const find = (column: string) =>
+    supabase
+      .from("shifts")
+      .select("id, opened_at, status")
+      .eq(column as "user_id", userId)
+      .eq("status", "open")
+      .order("opened_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+  let fallback = await find("user_id");
+  if (fallback.error && isMissingColumn(fallback.error, "user_id")) {
+    fallback = await find("opened_by");
+  }
 
   if (fallback.error) {
     return { shift: null, error: "تعذر التحقق من حالة الوردية." };
@@ -72,15 +81,20 @@ export async function openShift(
     return { shift: null, error: "تعذر فتح الوردية. حاول مرة أخرى." };
   }
 
-  const fallback = await supabase
-    .from("shifts")
-    .insert({
-      user_id: userId,
-      status: "open",
-      opening_cash: openingCash,
-    } as never)
-    .select("id, opened_at, status")
-    .single();
+  const insert = (column: string) =>
+    supabase
+      .from("shifts")
+      .insert({
+        [column]: userId,
+        status: "open",
+        opening_cash: openingCash,
+      } as never)
+      .select("id, opened_at, status")
+      .single();
+  let fallback = await insert("user_id");
+  if (fallback.error && isMissingColumn(fallback.error, "user_id")) {
+    fallback = await insert("opened_by");
+  }
 
   if (!fallback.error && fallback.data) {
     return { shift: fallback.data, error: null };

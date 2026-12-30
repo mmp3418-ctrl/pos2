@@ -26,6 +26,12 @@ function guarded(item: SyncItem): string[] {
   if (item.kind === "customer_payment") {
     keys.push(item.payload.customer_id);
   }
+  if (item.kind === "purchase_complete" && item.payload.supplier_id) {
+    keys.push(item.payload.supplier_id);
+  }
+  if (item.kind === "supplier_payment") {
+    keys.push(item.payload.supplier_id);
+  }
   return keys;
 }
 

@@ -64,7 +64,7 @@ export async function submitSetup(
     console.warn("setup submit failed", cause);
     return {
       ok: false,
-      error: cause instanceof Error ? cause.message : "تعذر إكمال الإعداد. أعد المحاولة.",
+      error: cause instanceof Error && /[\u0600-\u06FF]/.test(cause.message) ? cause.message : "تعذر إكمال الإعداد. أعد المحاولة.",
       step: null,
     };
   }

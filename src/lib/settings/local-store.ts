@@ -1,5 +1,6 @@
 import { instanceScoped } from "@/lib/instance";
 import { kvGet, kvSet } from "@/lib/offline-db";
+import { normalizeCurrencyCode } from "@/lib/settings/currency";
 
 export type SettingsPatch = Record<string, unknown>;
 
@@ -37,6 +38,42 @@ export const SETTINGS_COLUMN_ALIASES: Record<string, string> = {
   theme_palette: "theme_key",
   theme_accent: "accent_hex",
 };
+
+/** Names used by the compact schema; written only where that column exists. */
+const COMPACT_ALIASES: Record<string, string> = {
+  business_activity: "activity_type",
+  default_discount_type: "default_discount_mode",
+};
+
+/** The column of `row` that holds a setting, if any. */
+export function settingsColumn(key: string, row: SettingsPatch): string | null {
+  return [key, SETTINGS_COLUMN_ALIASES[key], COMPACT_ALIASES[key]].find((column) => column && column in row) ?? null;
+}
+
+/** Reads a setting from `row` under whichever name it is stored. */
+export function readSetting(key: string, row: SettingsPatch): unknown {
+  const column = settingsColumn(key, row);
+  if (!column) {
+    return undefined;
+  }
+  const value = row[column];
+  if (key === "currency_code") {
+    return normalizeCurrencyCode(value);
+  }
+  return column === "activity_type" && value === "general" ? null : value;
+}
+
+/** Values to write straight into `row`, leaving out settings it has no column for. */
+export function toSettingsColumns(patch: SettingsPatch, row: SettingsPatch): SettingsPatch {
+  const columns: SettingsPatch = {};
+  for (const [key, value] of Object.entries(patch)) {
+    const column = settingsColumn(key, row);
+    if (column && column !== "id") {
+      columns[column] = value === null && column === "activity_type" ? "general" : value;
+    }
+  }
+  return columns;
+}
 
 function asPatch(value: unknown): SettingsPatch {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as SettingsPatch) : {};
@@ -106,7 +143,7 @@ export async function writeLocalSettings(record: LocalSettingsRecord): Promise<v
   const web = writeWebStorage(record);
   const idb = await kvSet(IDB_KEY, record);
   if (!web || !idb) {
-    throw new Error(web ? "IndexedDB unavailable" : "browser storage unavailable");
+    throw new Error(web ? "تخزين IndexedDB غير متاح في هذا المتصفح" : "تخزين المتصفح غير متاح");
   }
 }
 
@@ -197,7 +234,7 @@ export function localSettingsOverlay(
   }
   const overlay: SettingsPatch = {};
   for (const [key, value] of Object.entries(record.settings)) {
-    if (!(key in row) && !(SETTINGS_COLUMN_ALIASES[key] in row)) {
+    if (!settingsColumn(key, row)) {
       overlay[key] = value;
     }
   }
@@ -213,9 +250,8 @@ export function isAbandonedSetup(record: LocalSettingsRecord): boolean {
 export function mergeRemoteSettings(local: SettingsPatch, row: SettingsPatch): SettingsPatch {
   const merged = { ...local };
   for (const key of Object.keys(local)) {
-    const column = key in row ? key : SETTINGS_COLUMN_ALIASES[key];
-    if (column && column in row) {
-      merged[key] = row[column];
+    if (settingsColumn(key, row)) {
+      merged[key] = readSetting(key, row);
     }
   }
   return merged;

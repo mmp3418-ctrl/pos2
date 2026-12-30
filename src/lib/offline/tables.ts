@@ -14,6 +14,7 @@ export const MIRRORED_TABLES = [
   "expenses",
   "stock_movements",
   "suppliers",
+  "purchases",
 ] as const;
 
 export type MirroredTable = (typeof MIRRORED_TABLES)[number];

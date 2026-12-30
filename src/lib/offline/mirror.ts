@@ -24,6 +24,7 @@ const LIMITS: Partial<Record<MirroredTable, Limit>> = {
   payments: { max: 3000, order: "created_at" },
   expenses: { max: 2000, order: "created_at" },
   stock_movements: { max: 1000, order: "created_at" },
+  purchases: { max: 1000, order: "created_at" },
 };
 
 const CHILDREN: Partial<Record<MirroredTable, { parent: MirroredTable; key: string }>> = {
@@ -34,12 +35,17 @@ const PARENTS_PER_REQUEST = 100;
 
 const pulledAt = new Map<MirroredTable, number>();
 const inflight = new Map<MirroredTable, Promise<boolean>>();
+/** Tables changed while a pull of them was already reading. */
+const outdated = new Set<MirroredTable>();
 let batch: { tables: Set<MirroredTable>; done: Promise<boolean> } | null = null;
 let watching = false;
 
 export function invalidateMirror(tables: readonly MirroredTable[] = MIRRORED_TABLES): void {
   for (const table of tables) {
     pulledAt.delete(table);
+    if (inflight.has(table) && !batch?.tables.has(table)) {
+      outdated.add(table);
+    }
   }
 }
 
@@ -237,7 +243,9 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
       state.meta = { ...state.meta, pulled_at: new Date().toISOString(), columns: { ...state.meta.columns, ...columns }, truncated: capped };
     });
     for (const table of Object.keys(fresh) as MirroredTable[]) {
-      pulledAt.set(table, Date.now());
+      if (!outdated.has(table)) {
+        pulledAt.set(table, Date.now());
+      }
     }
     return true;
   } catch (error) {
@@ -253,7 +261,7 @@ export function refreshMirror(tables: readonly MirroredTable[]): Promise<boolean
   for (const table of tables) {
     const running = inflight.get(table);
     if (running) {
-      waits.add(running);
+      waits.add(running.then((ok) => (ok && !pulledAt.has(table) ? refreshMirror([table]) : ok)));
       continue;
     }
     if (Date.now() - (pulledAt.get(table) ?? 0) < FRESH_MS) {
@@ -266,7 +274,12 @@ export function refreshMirror(tables: readonly MirroredTable[]): Promise<boolean
           batch = null;
           return pull([...current.tables]);
         })
-        .finally(() => current.tables.forEach((t) => inflight.delete(t)));
+        .finally(() =>
+          current.tables.forEach((t) => {
+            inflight.delete(t);
+            outdated.delete(t);
+          }),
+        );
       batch = current;
     }
     batch.tables.add(table);

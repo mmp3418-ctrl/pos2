@@ -2,6 +2,8 @@ import { toMinor, type AppDb } from "@/lib/data/db";
 import { afterSuccessfulMutation } from "@/lib/data/mutate";
 import { loadStoreSettings } from "@/lib/data/settings";
 import { getCurrencyScale, minorToDecimalString, parseMoneyInput } from "@/lib/money";
+import { submitOperation } from "@/lib/offline/engine";
+import { readerFor } from "@/lib/offline/reader";
 import { milliToQtyString, parseQtyInput } from "@/lib/qty";
 import { isMissingColumn } from "@/lib/sales/schema";
 import type { CollectionPaymentMethod } from "@/lib/customers/types";
@@ -34,7 +36,7 @@ export type PurchaseProductOption = {
   cost_price_minor: number;
 };
 
-export async function loadPurchasesModule(db: AppDb): Promise<{
+export async function loadPurchasesModule(remote: AppDb): Promise<{
   suppliers: SupplierRow[];
   purchases: PurchaseRow[];
   products: PurchaseProductOption[];
@@ -42,6 +44,7 @@ export async function loadPurchasesModule(db: AppDb): Promise<{
   locale: string;
   timezone: string;
 }> {
+  const db = await readerFor(remote, ["suppliers", "purchases", "products"]);
   const store = await loadStoreSettings(db);
   const scale = getCurrencyScale(store.currency_code, store.locale);
 
@@ -158,6 +161,11 @@ export async function saveSupplier(
     return { error: "أدخل اسم المورد." };
   }
 
+  const local = await submitOperation((id) => ({ kind: "supplier_create", payload: { id, fields: { name, phone: input.phone } } }));
+  if (local) {
+    return { error: local.error };
+  }
+
   const { error } = await db.from("suppliers").insert({
     name,
     phone: input.phone,
@@ -186,14 +194,14 @@ export async function completePurchase(
     return { error: "أضف صنفًا واحدًا على الأقل." };
   }
 
-  const store = await loadStoreSettings(db);
+  const store = await loadStoreSettings(await readerFor(db, [], { localOnly: true }));
   const scale = getCurrencyScale(store.currency_code, store.locale);
   const paidMinor = parseMoneyInput(input.paidAmount, scale);
   if (paidMinor === null || paidMinor < 0) {
     return { error: "أدخل مبلغًا مدفوعًا صالحًا." };
   }
 
-  const items = [];
+  const items: Array<{ product_id: string; qty: string; unit_cost: string }> = [];
   for (const item of input.items) {
     const qtyMilli = parseQtyInput(item.qty);
     const unitCostMinor = parseMoneyInput(item.unit_cost, scale);
@@ -208,6 +216,20 @@ export async function completePurchase(
       qty: milliToQtyString(qtyMilli),
       unit_cost: minorToDecimalString(unitCostMinor, scale),
     });
+  }
+
+  const local = await submitOperation((_id, at) => ({
+    kind: "purchase_complete",
+    payload: {
+      supplier_id: input.supplierId,
+      paid_amount: minorToDecimalString(paidMinor, scale),
+      payment_method: input.paymentMethod,
+      items,
+      created_at: at,
+    },
+  }));
+  if (local) {
+    return { error: local.error };
   }
 
   const { error } = await db.rpc("complete_purchase", {
@@ -240,11 +262,24 @@ export async function recordSupplierPayment(
     note: string | null;
   },
 ): Promise<{ error: string | null }> {
-  const store = await loadStoreSettings(db);
+  const store = await loadStoreSettings(await readerFor(db, [], { localOnly: true }));
   const scale = getCurrencyScale(store.currency_code, store.locale);
   const amountMinor = parseMoneyInput(input.amount, scale);
   if (amountMinor === null || amountMinor <= 0) {
     return { error: "أدخل مبلغ سداد أكبر من صفر." };
+  }
+
+  const local = await submitOperation(() => ({
+    kind: "supplier_payment",
+    payload: {
+      supplier_id: input.supplierId,
+      amount: minorToDecimalString(amountMinor, scale),
+      payment_method: input.paymentMethod,
+      note: input.note,
+    },
+  }));
+  if (local) {
+    return { error: local.error };
   }
 
   const { error } = await db.rpc("record_supplier_payment", {

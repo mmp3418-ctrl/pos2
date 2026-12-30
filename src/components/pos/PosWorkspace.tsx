@@ -162,6 +162,8 @@ export function PosWorkspace({
   const [splitOpen, setSplitOpen] = useState(false);
   const [hardwareMessage, setHardwareMessage] = useState<string | null>(null);
   const checkoutLock = useRef(false);
+  // Retrying the same cart after an unclear failure reuses its key.
+  const checkoutAttempt = useRef<{ cart: string; key: string } | null>(null);
   const sync = useOfflineSync();
   const offlineCount = sync.items.filter((item) => item.kind === "sale_complete").length + sync.legacySales;
   const offlineError = sync.items.find((item) => item.kind === "sale_complete" && item.error)?.error ?? null;
@@ -271,6 +273,7 @@ export function PosWorkspace({
   }
 
   const resetSaleFields = useCallback(() => {
+    checkoutAttempt.current = null;
     setItems([]);
     setDiscountInput("0");
     setDiscountMode(storeSettings.default_discount_type);
@@ -551,7 +554,11 @@ export function PosWorkspace({
       qty: item.qty,
       unit_price: minorToDecimalString(item.unit_price_minor, scale),
     }));
-    const idempotencyKey = newId();
+    const cart = JSON.stringify([shiftId, discountDecimal, paidDecimal, paymentMethod, saleItems]);
+    if (checkoutAttempt.current?.cart !== cart) {
+      checkoutAttempt.current = { cart, key: newId() };
+    }
+    const idempotencyKey = checkoutAttempt.current.key;
     const localReceipt: CompletedReceipt = {
       invoice_number: `محلي-${idempotencyKey.slice(0, 8)}`,
       created_at: new Date().toISOString(),

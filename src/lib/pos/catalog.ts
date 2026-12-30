@@ -1,6 +1,7 @@
 import { majorToMinor, getCurrencyScale } from "@/lib/money";
 import type { AppDb } from "@/lib/data/db";
 import { loadStoreSettings } from "@/lib/data/settings";
+import { loadProductSkus } from "@/lib/products/sku";
 import type { PosCategory, PosCustomer, PosProduct, PosStore } from "@/lib/pos/types";
 
 function asNumber(value: string | number | null | undefined): number {
@@ -22,6 +23,7 @@ export async function loadPosCatalog(supabase: AppDb): Promise<{
   customers: PosCustomer[];
 }> {
 
+  const skusLoading = loadProductSkus(supabase);
   const [storeSettings, categoriesResult, productsPrimary, customersResult] =
     await Promise.all([
       loadStoreSettings(supabase),
@@ -99,6 +101,7 @@ export async function loadPosCatalog(supabase: AppDb): Promise<{
     );
   }
 
+  const skus = await skusLoading;
   const store: PosStore = {
     store_name: storeSettings.store_name,
     logo_url: storeSettings.logo_url,
@@ -119,7 +122,7 @@ export async function loadPosCatalog(supabase: AppDb): Promise<{
       category_id: product.category_id,
       name: product.name,
       barcode: product.barcode,
-      sku: null,
+      sku: skus.get(product.id) ?? null,
       sale_price_minor: majorToMinor(asNumber(product.sale_price), scale),
       wholesale_price_minor: majorToMinor(asNumber(product.wholesale_price), scale),
       cost_price_minor: majorToMinor(asNumber(product.cost_price), scale),

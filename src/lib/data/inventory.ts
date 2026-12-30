@@ -1,10 +1,12 @@
 import type { AppDb } from "@/lib/data/db";
 import { afterSuccessfulMutation } from "@/lib/data/mutate";
 import { submitOperation } from "@/lib/offline/engine";
+import type { CatalogCategory } from "@/lib/products/types";
 import type { Operation } from "@/lib/offline/operations";
 import { readerFor } from "@/lib/offline/reader";
 import { loadProductsModule as readProductsModule } from "@/lib/products/catalog";
 import { getProductErrorMessage } from "@/lib/products/errors";
+import { normalizeBarcodeInput } from "@/lib/utils";
 import type { AdjustStockArgs, UserRole } from "@/types/database";
 
 export async function loadProductsModule(db: AppDb, role: UserRole) {
@@ -20,6 +22,7 @@ export type ProductWritePayload = {
   name: string;
   category_id: string | null;
   barcode: string | null;
+  sku?: string | null;
   cost_price: string;
   sale_price: string;
   min_stock_alert: string;
@@ -35,18 +38,35 @@ export async function saveProduct(
     userId: string;
     payload: ProductWritePayload;
     openingStock?: string;
+    /** Reused across retries of the same new product. */
+    clientId?: string;
   },
 ): Promise<{ error: string | null; productId?: string }> {
-  const writePayload = { ...input.payload };
-  const barcode = writePayload.barcode?.trim() || null;
-  const fields = { ...writePayload, barcode };
-  const local = await submitOperation((id) =>
-    input.productId
-      ? { kind: "product_update", payload: { id: input.productId, fields } }
-      : { kind: "product_create", payload: { id, fields, opening_stock: input.openingStock ?? "0" } },
+  const code = (value: string | null | undefined) => normalizeBarcodeInput(value ?? "") || null;
+  const barcode = code(input.payload.barcode);
+  const writePayload = {
+    ...input.payload,
+    name: input.payload.name.trim(),
+    barcode,
+    category_id: input.payload.category_id || null,
+    ...(input.payload.sku === undefined ? {} : { sku: code(input.payload.sku) }),
+  };
+  const local = await submitOperation(
+    (id) =>
+      input.productId
+        ? { kind: "product_update", payload: { id: input.productId, fields: { ...writePayload } } }
+        : { kind: "product_create", payload: { id, fields: { ...writePayload }, opening_stock: input.openingStock ?? "0" } },
+    { id: input.productId ? undefined : input.clientId },
   );
   if (local) {
     return local.item ? { error: null, productId: input.productId ?? local.item.id } : { error: local.error };
+  }
+
+  if (writePayload.sku !== undefined) {
+    const probe = await db.from("products").select("sku").limit(1);
+    if (probe.error) {
+      delete (writePayload as ProductWritePayload).sku;
+    }
   }
 
   if (barcode) {
@@ -224,6 +244,15 @@ export async function adjustStock(
 
   await afterSuccessfulMutation("adjust_stock");
   return { error: null };
+}
+
+export async function loadActiveCategories(db: AppDb): Promise<CatalogCategory[]> {
+  const { data, error } = await (await readerFor(db, ["categories"])).from("categories").select("*").order("name").limit(500);
+  if (error) {
+    console.warn("categories unavailable", error.code);
+    return [];
+  }
+  return (data ?? []).filter((row) => row.is_active !== false).map((row) => ({ id: row.id, name: row.name, is_active: true }));
 }
 
 export async function createCategory(

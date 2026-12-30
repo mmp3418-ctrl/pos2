@@ -1,5 +1,6 @@
 import { readPosSession } from "@/lib/auth/pos-session";
 import type { AppDb } from "@/lib/data/db";
+import { mapSettingsRow } from "@/lib/data/settings";
 import { kvGet, kvSet, readOfflinePosUsers, readOfflineStoreSettings } from "@/lib/offline-db";
 import { isBrowserOffline } from "@/lib/offline/connectivity";
 import { LocalQuery, queryError, type RowSource } from "@/lib/offline/local-query";
@@ -50,7 +51,12 @@ function source(localOnly: boolean): RowSource {
   return async (table) => {
     if (table === "store_settings") {
       const row = await settingsRow(localOnly);
-      return row ? [row] : queryError("LOCAL", "no local store settings");
+      if (!row) {
+        return queryError("LOCAL", "no local store settings");
+      }
+      // Loaders that select single columns get the same values as the mapped settings.
+      const { store_name, currency_code, locale, timezone, logo_url, phone, address, receipt_header, receipt_footer } = mapSettingsRow(row);
+      return [{ ...row, store_name, currency_code, locale, timezone, logo_url, phone, address, receipt_header, receipt_footer }];
     }
     if (table === "profiles") {
       return profileRows();
@@ -70,6 +76,11 @@ function source(localOnly: boolean): RowSource {
     }
     return rows;
   };
+}
+
+/** Makes the next read fetch the settings again. */
+export function forgetSettingsRow(): void {
+  settingsRead = null;
 }
 
 /** The database id of a record created on this device, once known. */

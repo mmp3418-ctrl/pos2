@@ -47,7 +47,9 @@ import {
 import { loadLiveShift, type LiveShift } from "@/lib/data/shifts";
 import { isBrowserOffline } from "@/lib/offline/connectivity";
 import { DASHBOARD_ROUTES } from "@/lib/navigation/routes";
-import { createClient } from "@/lib/supabase/client";
+import { forgetSettingsRow } from "@/lib/offline/reader";
+import { deadline } from "@/lib/offline/remote";
+import { createClient, createSyncClient } from "@/lib/supabase/client";
 import { domainsOverlap, emitSyncEvent, subscribeSync } from "@/lib/sync/bus";
 import { tableToDomains, type SyncDomain } from "@/lib/sync/domains";
 import { pullModules } from "@/lib/sync/hydrate";
@@ -278,6 +280,9 @@ export function AppSyncProvider({
     });
 
     function queueRealtime(table: string) {
+      if (table === "store_settings") {
+        forgetSettingsRow();
+      }
       for (const domain of tableToDomains(table)) {
         pendingDomains.add(domain);
       }
@@ -295,8 +300,42 @@ export function AppSyncProvider({
       }, 250);
     }
 
+    let generation = 0;
+
     function attachChannels() {
       const stamp = Date.now();
+      const mine = ++generation;
+      // Databases that hide rows from Realtime announce changes in sync_signals.
+      void createSyncClient()
+        .from("sync_signals")
+        .select("table_name")
+        .limit(1)
+        .abortSignal(deadline())
+        .then(({ error }) => {
+          if (mine !== generation) {
+            return;
+          }
+          if (error) {
+            attachTableChannels(stamp);
+            return;
+          }
+          channels = [
+            supabase
+              .channel(`app-sync-signals-${stamp}`)
+              .on("postgres_changes", { event: "*", schema: "public", table: "sync_signals" }, (change) => {
+                const table = (change.new as { table_name?: unknown }).table_name;
+                queueRealtime(typeof table === "string" ? table : "");
+              })
+              .subscribe((status) => {
+                if (status === "SUBSCRIBED") {
+                  flushSettings();
+                }
+              }),
+          ];
+        });
+    }
+
+    function attachTableChannels(stamp: number) {
       channels = REALTIME_GROUPS.map((tables, index) => {
         const channel = supabase.channel(`app-sync-${index}-${stamp}`);
         for (const table of tables) {
@@ -317,6 +356,7 @@ export function AppSyncProvider({
     }
 
     function detachChannels() {
+      generation += 1;
       for (const channel of channels) {
         void supabase.removeChannel(channel);
       }

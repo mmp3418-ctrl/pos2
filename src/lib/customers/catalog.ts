@@ -35,7 +35,7 @@ export async function loadCustomersModule(supabase: AppDb): Promise<{
   const storeWithLogo = await supabase
     .from("store_settings")
     .select("store_name, currency_code, locale, timezone")
-    .eq("id", true)
+    .limit(1)
     .maybeSingle();
 
   const storeRow = storeWithLogo.data;

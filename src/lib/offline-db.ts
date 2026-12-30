@@ -2,7 +2,7 @@ import { instanceScoped } from "@/lib/instance";
 import { MIRRORED_TABLES } from "@/lib/offline/tables";
 
 const DB_NAME = instanceScoped("manzuma-offline");
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 export const OFFLINE_STORES = {
   kv: "kv",

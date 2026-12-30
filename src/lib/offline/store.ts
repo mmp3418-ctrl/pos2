@@ -19,6 +19,8 @@ export type MirrorMeta = {
   truncated?: MirroredTable[];
   /** Whether migration 021 is installed. */
   keyed?: boolean;
+  /** Whether sync_operation accepts every kind of operation. */
+  full?: boolean;
 };
 
 const META_KEY = "mirror.meta";

@@ -1,7 +1,9 @@
 import { signIn } from "@/lib/auth/pos-auth";
 import { readPosSession } from "@/lib/auth/pos-session";
-import { asRecord, cleanFullName, normalizeUsername } from "@/lib/auth/pos-user";
+import { ADMIN_PERMISSIONS, asRecord, cleanFullName, normalizeUsername } from "@/lib/auth/pos-user";
+import { readAuthEnvelope } from "@/lib/auth/rpc-envelope";
 import { readModuleCache, readShellCache, writeModuleCache, writeShellCache } from "@/lib/cache/session-cache";
+import { isMissingFunction } from "@/lib/data/pos-users";
 import {
   mapSettingsRow,
   readSettingsRow,
@@ -9,18 +11,21 @@ import {
   type LiveStoreSettings,
   type StoreSettingsUpdate,
 } from "@/lib/data/settings";
+import { forgetSettingsRow } from "@/lib/offline/reader";
 import {
   hydrateLocalSettings,
   isAbandonedSetup,
   mergeRemoteSettings,
+  toSettingsColumns,
   toSettingsPayload,
   writeLocalSettings,
   type LocalSessionSnapshot,
   type LocalSettingsRecord,
   type SettingsPatch,
 } from "@/lib/settings/local-store";
+import { describeSettingsError } from "@/lib/settings/write-errors";
 import { markLocalSetupFlag } from "@/lib/setup/state";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, createSyncClient } from "@/lib/supabase/client";
 import { emitSyncEvent } from "@/lib/sync/bus";
 import { uploadStoreLogo } from "@/lib/uploads/upload-logo";
 import type { Json } from "@/types/database";
@@ -37,12 +42,8 @@ export type DualWriteResult =
   | { status: "db_only"; localError: string }
   | { status: "failed"; error: string; adminPending: boolean };
 
-// The database client puts a stack trace in the details of these failures.
-const NETWORK_FAILURE = /failed to fetch|networkerror|network request failed|fetch failed|load failed|timeouterror|aborterror/i;
-const NETWORK_FAILURE_TEXT = "لا يوجد اتصال بالخادم، وستُعاد المحاولة تلقائيًا";
-
 export function localOnlyMessage(dbError: string): string {
-  const reason = NETWORK_FAILURE.test(dbError) ? NETWORK_FAILURE_TEXT : dbError;
+  const reason = describeSettingsError(dbError);
   return `تم الحفظ في الجهاز؛ تعذر الحفظ في قاعدة البيانات: ${reason}`;
 }
 
@@ -60,22 +61,16 @@ export function describeDualWrite(result: DualWriteResult): { error?: string; su
 }
 
 function errorText(cause: unknown): string {
-  const record = asRecord(cause);
-  const message = cause instanceof Error ? cause.message : record?.message;
-  if (typeof message === "string" && message.trim()) {
-    if (!record?.code && NETWORK_FAILURE.test(message)) {
-      return NETWORK_FAILURE_TEXT;
-    }
-    const details = typeof record?.details === "string" && record.details ? ` (${record.details})` : "";
-    return `${message}${details}`;
+  const code = asRecord(cause)?.code;
+  if (typeof code === "string" && code) {
+    console.warn("settings write rejected", code);
   }
-  return typeof cause === "string" && cause ? cause : JSON.stringify(cause) ?? "unknown error";
+  return describeSettingsError(cause);
 }
 
 function envelopeError(data: unknown): string {
   const body = asRecord(data);
-  const message = body?.error ?? body?.message;
-  return typeof message === "string" && message ? message : `unexpected response: ${JSON.stringify(data)}`;
+  return describeSettingsError(body?.error ?? body?.message);
 }
 
 // Saves and retries run one at a time so an older write cannot land last.
@@ -106,15 +101,16 @@ async function createAdmin(entry: { admin: DualWriteAdmin; attempted: boolean })
       p_password: admin.password,
       p_full_name: cleanFullName(admin.full_name),
       p_role: "admin",
-      p_permissions: null,
+      p_permissions: { ...ADMIN_PERMISSIONS },
     })
     .abortSignal(AbortSignal.timeout(RPC_TIMEOUT_MS));
   if (error) {
-    throw new Error(errorText(error));
+    throw new Error(isMissingFunction(error) ? "دالة إنشاء المستخدمين غير مثبتة في قاعدة البيانات." : errorText(error));
   }
-  if (asRecord(data)?.ok !== true) {
+  const created = readAuthEnvelope(data, "تعذر إنشاء حساب المدير. تحقق من البيانات ثم أعد المحاولة.");
+  if (!created.ok) {
     entry.attempted = false;
-    throw new Error(envelopeError(data));
+    throw new Error(created.error);
   }
 
   const signedIn = await signIn(username, admin.password);
@@ -123,11 +119,53 @@ async function createAdmin(entry: { admin: DualWriteAdmin; attempted: boolean })
   }
 }
 
+/** Writes straight to the settings row where no sync function is installed. */
+async function updateSettingsRow(patch: SettingsPatch): Promise<void> {
+  const db = createSyncClient();
+  const deadline = () => AbortSignal.timeout(RPC_TIMEOUT_MS);
+  const current = await db.from("store_settings").select("*").limit(1).abortSignal(deadline()).maybeSingle();
+  if (current.error) {
+    throw new Error(errorText(current.error));
+  }
+  const row = asRecord(current.data);
+  if (!row) {
+    throw new Error(describeSettingsError({ code: "PGRST202" }));
+  }
+  const write = (values: SettingsPatch) => db.from("store_settings").update(values).eq("id", row.id).select("id").abortSignal(deadline());
+
+  const { setup_completed: completed, ...values } = patch;
+  const columns = toSettingsColumns(values, row);
+  const steps: SettingsPatch[] = [];
+  if (Object.keys(columns).length > 0) {
+    steps.push(columns);
+  }
+  // Marked only once the values above are stored.
+  if (completed === true && "setup_completed" in row) {
+    steps.push({ setup_completed: true });
+  }
+  for (const step of steps) {
+    let result = await write(step);
+    if (result.error?.code === "23502") {
+      result = await write(Object.fromEntries(Object.entries(step).map(([key, value]) => [key, value ?? ""])));
+    }
+    if (result.error) {
+      throw new Error(errorText(result.error));
+    }
+    if (!result.data?.length) {
+      throw new Error(describeSettingsError({ code: "42501" }));
+    }
+  }
+}
+
 async function upsertSettings(patch: SettingsPatch): Promise<void> {
   const supabase = createClient();
   const { data, error } = await supabase
     .rpc("upsert_store_settings_sync", { p_payload: toSettingsPayload(patch) as Json })
     .abortSignal(AbortSignal.timeout(RPC_TIMEOUT_MS));
+  if (error?.code === "PGRST202") {
+    await updateSettingsRow(patch);
+    return;
+  }
   if (error) {
     throw new Error(errorText(error));
   }
@@ -156,6 +194,7 @@ async function writeDatabase(patch: SettingsPatch): Promise<void> {
     patch.logo_url = uploaded.url;
   }
   await upsertSettings(patch);
+  forgetSettingsRow();
 }
 
 function withUploadedLogo(record: LocalSettingsRecord): LocalSettingsRecord {
@@ -199,6 +238,7 @@ async function settle(saved: LocalSettingsRecord, dbError: string | null): Promi
     await writeLocalSettings({
       ...record,
       pending: dbError === null ? {} : record.pending,
+      setup_completed: record.setup_completed || (dbError === null && record.pending.setup_completed === true),
       pending_db_sync: dbError !== null,
       db_error: dbError,
       session: sessionSnapshot() ?? record.session,
@@ -250,7 +290,7 @@ export function saveStoreAndAdminDualWrite({
       pending,
       pending_db_sync: true,
       db_error: null,
-      setup_completed: patch.setup_completed === true || previous?.setup_completed === true || !adminUser,
+      setup_completed: previous?.setup_completed === true || (!adminUser && patch.setup_completed !== true),
       session: sessionSnapshot(),
       updated_at: new Date().toISOString(),
     };
@@ -261,9 +301,10 @@ export function saveStoreAndAdminDualWrite({
       await writing;
     };
 
-    const [local, db] = await Promise.allSettled([writeLocal(), writeDatabase({ ...pending })]);
+    const [local] = await Promise.allSettled([writeLocal()]);
+    const [db] = await Promise.allSettled([writeDatabase({ ...pending })]);
     const adminPending = pendingAdmin !== null;
-    if (patch.setup_completed === true && !adminPending && (local.status === "fulfilled" || db.status === "fulfilled")) {
+    if (patch.setup_completed === true && db.status === "fulfilled") {
       markLocalSetupFlag(true);
     }
 

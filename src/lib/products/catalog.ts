@@ -4,6 +4,7 @@ import { getCurrencyScale, majorToMinor } from "@/lib/money";
 import { qtyToMilli } from "@/lib/qty";
 import type { UserRole } from "@/types/database";
 
+import { loadProductSkus } from "./sku";
 import type { CatalogCategory, CatalogProduct, CatalogStore } from "./types";
 
 function asNumber(value: string | number | null | undefined): number {
@@ -40,6 +41,7 @@ export async function loadProductsModule(
 }> {
   const isAdmin = role === "admin";
 
+  const skusLoading = loadProductSkus(supabase);
   const storeSettings = await loadStoreSettings(supabase);
 
   const categoriesWithStatus = await supabase
@@ -137,6 +139,7 @@ export async function loadProductsModule(
     );
   }
 
+  const skus = await skusLoading;
   const currency = storeSettings.currency_code;
   const locale = storeSettings.locale;
   const scale = getCurrencyScale(currency, locale);
@@ -157,6 +160,7 @@ export async function loadProductsModule(
       category_id: product.category_id,
       name: product.name,
       barcode: product.barcode,
+      sku: skus.get(product.id) ?? null,
       cost_price_minor: isAdmin ? majorToMinor(asNumber(product.cost_price), scale) : 0,
       sale_price_minor: majorToMinor(asNumber(product.sale_price), scale),
       wholesale_price_minor: isAdmin

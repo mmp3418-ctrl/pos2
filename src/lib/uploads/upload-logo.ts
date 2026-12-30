@@ -35,7 +35,12 @@ export async function uploadStoreLogo(
   });
   if (error) {
     console.warn("logo upload failed", error.message);
-    return { ok: false, error: `تعذر رفع الشعار: ${error.message}` };
+    return {
+      ok: false,
+      error: /bucket not found/i.test(error.message)
+        ? "مساحة تخزين الشعار غير مهيأة في قاعدة البيانات."
+        : "تعذر رفع الشعار. تحقق من الاتصال ثم أعد المحاولة.",
+    };
   }
   return { ok: true, url: bucket.getPublicUrl(path).data.publicUrl };
 }

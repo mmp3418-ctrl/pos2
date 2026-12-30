@@ -1,13 +1,13 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { Barcode, Check, Printer } from "lucide-react";
 
 import { Dialog } from "@/components/ui/Dialog";
 import { Icon } from "@/components/ui/Icon";
-import { saveProduct } from "@/lib/data/inventory";
+import { loadActiveCategories, loadProductsModule, saveProduct } from "@/lib/data/inventory";
 import { loadPosCatalog } from "@/lib/data/pos";
-import { loadProductsModule } from "@/lib/data/inventory";
+import { newId } from "@/lib/offline/engine";
 import { writeModuleCache } from "@/lib/cache/session-cache";
 import { normalizeBarcodeInput } from "@/lib/format";
 import {
@@ -16,7 +16,7 @@ import {
   parseMoneyInput,
 } from "@/lib/money";
 import { generateUniqueBarcode } from "@/lib/products/barcode";
-import type { CatalogStore } from "@/lib/products/types";
+import type { CatalogCategory, CatalogStore } from "@/lib/products/types";
 import { milliToQtyString, parseQtyInput } from "@/lib/qty";
 import { createClient } from "@/lib/supabase/client";
 import type { UserRole } from "@/types/database";
@@ -57,6 +57,29 @@ export function AddProductModal({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [costPrice, setCostPrice] = useState("");
+  const [sku, setSku] = useState("");
+  const [categoryId, setCategoryId] = useState("");
+  const [categories, setCategories] = useState<CatalogCategory[]>([]);
+  const clientId = useRef<string | null>(null);
+  const saving = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    let cancelled = false;
+    loadActiveCategories(createClient())
+      .then((rows) => {
+        if (!cancelled) {
+          setCategories(rows);
+        }
+      })
+      .catch((cause) => console.warn("categories unavailable", cause));
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   if (!open) {
     return null;
@@ -91,10 +114,22 @@ export function AddProductModal({
   }
 
   async function persist() {
-    if (pending) {
+    if (saving.current) {
       return;
     }
+    saving.current = true;
+    try {
+      await save();
+    } catch (cause) {
+      console.error("saving product failed", cause);
+      setError("تعذر حفظ المنتج. حاول مرة أخرى.");
+    } finally {
+      saving.current = false;
+      setPending(false);
+    }
+  }
 
+  async function save() {
     const trimmedName = name.trim();
     if (!trimmedName) {
       setError("أدخل اسم المنتج.");
@@ -102,8 +137,9 @@ export function AddProductModal({
     }
 
     const saleMinor = parseMoneyInput(price, scale);
-    const wholesaleMinor = parseMoneyInput(wholesalePrice, scale);
-    if (saleMinor === null || wholesaleMinor === null) {
+    const wholesaleMinor = parseMoneyInput(wholesalePrice.trim() || "0", scale);
+    const costMinor = parseMoneyInput(costPrice.trim() || "0", scale);
+    if (saleMinor === null || wholesaleMinor === null || costMinor === null) {
       setError("أدخل أسعارًا صحيحة دون تجاوز دقة العملة.");
       return;
     }
@@ -113,6 +149,10 @@ export function AddProductModal({
       setError("أدخل كمية صحيحة لا تقل عن صفر.");
       return;
     }
+
+    setPending(true);
+    setError(null);
+    clientId.current ??= newId();
 
     let nextBarcode = barcode.trim() ? normalizeBarcodeInput(barcode) : "";
     if (!nextBarcode) {
@@ -125,17 +165,16 @@ export function AddProductModal({
       setBarcode(nextBarcode);
     }
 
-    setPending(true);
-    setError(null);
-
     const result = await saveProduct(createClient(), {
       productId: null,
+      clientId: clientId.current,
       userId,
       payload: {
         name: trimmedName,
-        category_id: null,
+        category_id: categoryId || null,
         barcode: nextBarcode,
-        cost_price: minorToDecimalString(0, scale),
+        ...(sku.trim() ? { sku } : {}),
+        cost_price: minorToDecimalString(costMinor, scale),
         sale_price: minorToDecimalString(saleMinor, scale),
         wholesale_price: minorToDecimalString(wholesaleMinor, scale),
         min_stock_alert: "0",
@@ -146,18 +185,16 @@ export function AddProductModal({
     });
 
     if (result.error && !result.productId) {
-      setPending(false);
       setError(result.error);
       return;
     }
 
     try {
       await refreshCaches();
-    } catch {
+    } catch (cause) {
       // The products page still refetches from the sync event.
+      console.warn("catalog cache not refreshed", cause);
     }
-
-    setPending(false);
     onSaved({
       id: result.productId,
       name: trimmedName,
@@ -231,16 +268,54 @@ export function AddProductModal({
           </div>
         </label>
 
-        <label className="space-y-2 text-sm">
-          <span className="font-medium">كمية المنتج</span>
-          <input
-            dir="ltr"
-            inputMode="decimal"
-            value={stockQty}
-            onChange={(event) => setStockQty(event.target.value)}
-            className="app-field"
-          />
-        </label>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <label className="space-y-2 text-sm">
+            <span className="font-medium">سعر التكلفة</span>
+            <input
+              dir="ltr"
+              inputMode="decimal"
+              value={costPrice}
+              placeholder="0"
+              onChange={(event) => setCostPrice(event.target.value)}
+              className="app-field"
+            />
+          </label>
+          <label className="space-y-2 text-sm">
+            <span className="font-medium">كمية المنتج</span>
+            <input
+              dir="ltr"
+              inputMode="decimal"
+              value={stockQty}
+              onChange={(event) => setStockQty(event.target.value)}
+              className="app-field"
+            />
+          </label>
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <label className="min-w-0 space-y-2 text-sm">
+            <span className="font-medium">التصنيف</span>
+            <select value={categoryId} onChange={(event) => setCategoryId(event.target.value)} className="app-field">
+              <option value="">بدون تصنيف</option>
+              {categories.map((category) => (
+                <option key={category.id} value={category.id}>
+                  {category.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="min-w-0 space-y-2 text-sm">
+            <span className="font-medium">رمز الصنف (SKU)</span>
+            <input
+              dir="ltr"
+              value={sku}
+              maxLength={64}
+              placeholder="اختياري"
+              onChange={(event) => setSku(event.target.value)}
+              className="app-field"
+            />
+          </label>
+        </div>
 
         <label className="flex min-h-11 items-center gap-2 text-sm">
           <input

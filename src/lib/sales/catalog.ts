@@ -44,14 +44,14 @@ export async function loadSalesModule(supabase: AppDb): Promise<{
     .select(
       "store_name, logo_url, currency_code, locale, timezone, phone, address, receipt_header, receipt_footer",
     )
-    .eq("id", true)
+    .limit(1)
     .maybeSingle();
 
   const storeFallback = storeWithLogo.error
     ? await supabase
         .from("store_settings")
         .select("logo_url, phone, address, receipt_footer")
-        .eq("id", true)
+        .limit(1)
         .maybeSingle()
     : null;
 

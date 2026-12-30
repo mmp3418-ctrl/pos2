@@ -8,7 +8,7 @@ import { drainQueue, isFailed, isUnsynced, withDependents } from "@/lib/offline/
 import { deadline, isMissingFunction, isTransient, observe, type RemoteResponse } from "@/lib/offline/remote";
 import { sendOperation } from "@/lib/offline/sender";
 import { localStoreAvailable, mutateState, readQueue, readState, type LocalState } from "@/lib/offline/store";
-import { MIRRORED_TABLES, type MirroredTable } from "@/lib/offline/tables";
+import { MIRRORED_TABLES, emptyTables, type MirroredTable } from "@/lib/offline/tables";
 import { createSyncClient } from "@/lib/supabase/client";
 import { emitSyncEvent } from "@/lib/sync/bus";
 import { domainsForMutation } from "@/lib/sync/domains";
@@ -44,6 +44,9 @@ function touchedTables(items: SyncItem[]): MirroredTable[] {
   if (tables.has("sales")) {
     tables.add("payments").add("sale_items");
   }
+  if (tables.has("purchases")) {
+    tables.add("payments");
+  }
   return [...tables];
 }
 
@@ -57,25 +60,46 @@ function drop(state: LocalState, items: SyncItem[]): void {
   state.queue = state.queue.filter((i) => !ids.has(i.id));
 }
 
-let keyedConfirmed = false;
+type Support = { keyed: boolean; full: boolean };
+let confirmed: Support | null = null;
 
-async function detectKeyed(): Promise<boolean> {
-  if (keyedConfirmed) {
-    return true;
+/** Null when the database could not be reached. */
+async function probeSupport(): Promise<Support | null> {
+  if (confirmed) {
+    return confirmed;
   }
   const response = observe((await createSyncClient().rpc("sync_operation", { p_key: "", p_kind: "probe", p_payload: {} }).abortSignal(deadline())) as RemoteResponse);
   if (isTransient(response)) {
-    return (await readState([])).meta.keyed === true;
+    return null;
   }
   const keyed = !isMissingFunction(response) && response.status !== 404;
-  keyedConfirmed = keyed;
+  const support = { keyed, full: keyed && (response.data as { all_operations?: unknown } | null)?.all_operations === true };
+  confirmed = keyed ? support : null;
+  return support;
+}
+
+async function detectSupport(): Promise<Support> {
+  const support = await probeSupport();
+  if (!support) {
+    const { meta } = await readState([]);
+    return { keyed: meta.keyed === true, full: meta.full === true };
+  }
   await mutateState((state) => {
-    state.meta = { ...state.meta, keyed };
+    state.meta = { ...state.meta, ...support };
   });
-  return keyed;
+  return support;
+}
+
+/** Whether the database accepts writes only through its sync functions. */
+export async function acceptsOnlySyncFunctions(): Promise<boolean> {
+  if (localStoreAvailable()) {
+    return (await detectSupport()).full;
+  }
+  return !isBrowserOffline() && (await probeSupport())?.full === true;
 }
 
 const UNKEYED = new Set<SyncItem["kind"]>(["sale_complete", "sale_refund", "customer_payment", "stock_adjust"]);
+const FULL_ONLY = new Set<SyncItem["kind"]>(["purchase_complete", "supplier_payment"]);
 
 async function flushOnce(): Promise<{ synced: number; interrupted: boolean }> {
   const user = readPosSession()?.user;
@@ -83,17 +107,17 @@ async function flushOnce(): Promise<{ synced: number; interrupted: boolean }> {
   if (!user || !queue.some((i) => isUnsynced(i) && !isFailed(i))) {
     return { synced: 0, interrupted: false };
   }
-  const keyed = await detectKeyed();
+  const { keyed, full } = await detectSupport();
   let ids = { ...(await readState([])).meta.ids };
   const done: SyncItem[] = [];
 
   const result = await drainQueue(queue, {
     wait,
     now,
-    repeatable: (item) => keyed || !UNKEYED.has(item.kind),
+    repeatable: (item) => full || (!FULL_ONLY.has(item.kind) && (keyed || !UNKEYED.has(item.kind))),
     allowed: (item) => readPosSession()?.user.id === user.id && (item.actor_id === user.id || user.role === "admin"),
     send: async (item) => {
-      const sent = await sendOperation(item, ids);
+      const sent = await sendOperation(item, ids, full);
       if (sent.ids) {
         ids = { ...ids, ...sent.ids };
         const learned = sent.ids;
@@ -164,15 +188,37 @@ export function flushQueue(): Promise<void> {
 
 export type Submitted = { error: string | null; item: SyncItem | null };
 
+type Build = (id: string, at: string, state: LocalState) => Operation;
+
+/** Without local storage, databases that accept writes only through functions are called directly. */
+async function sendDirectly(build: Build, actorId: string, id: string): Promise<Submitted | null> {
+  if (isBrowserOffline() || !(await probeSupport())?.full) {
+    return null;
+  }
+  const at = now();
+  const operation = build(id, at, { tables: emptyTables(), queue: [], meta: { owner: null, pulled_at: null, seq: 0, columns: {}, ids: {} } });
+  const item = { ...operation, id, seq: 0, label: "", actor_id: actorId, status: "syncing", attempts: 1, error: null, created_at: at, creates: [], refs: [], effects: [] } as SyncItem;
+  const { outcome } = await sendOperation(item, {}, true);
+  if (outcome.status !== "synced") {
+    return { error: outcome.error, item: null };
+  }
+  const done = { ...item, status: "synced", result: outcome.result ?? null } as SyncItem;
+  announce([done]);
+  return { error: null, item: done };
+}
+
 /**
  * Applies an operation locally and queues it. When online, waits briefly for
  * the database so a rejection reaches the caller. Returns null when no local
  * copy is available and the caller should use the database directly.
  */
-export async function submitOperation(build: (id: string, at: string, state: LocalState) => Operation, options?: { id?: string }): Promise<Submitted | null> {
+export async function submitOperation(build: Build, options?: { id?: string }): Promise<Submitted | null> {
   const user = readPosSession()?.user;
-  if (!user || !(await ensureMirror())) {
+  if (!user) {
     return null;
+  }
+  if (!(await ensureMirror())) {
+    return sendDirectly(build, user.id, options?.id ?? newId());
   }
   const id = options?.id ?? newId();
   const at = now();

@@ -12,6 +12,7 @@ import {
   type PosSession,
   type PosUser,
 } from "@/lib/auth/pos-user";
+import { describeAuthError, envelopeToken, envelopeUser, readAuthEnvelope, type Envelope } from "@/lib/auth/rpc-envelope";
 import type { AppDb } from "@/lib/data/db";
 import type { Database, UserRole } from "@/types/database";
 
@@ -42,21 +43,17 @@ function describeRpcError(scope: string, error: RpcError, fallback: string): str
   return error.code ? fallback : NETWORK_ERROR;
 }
 
-/** Reads the `{ ok, error }` envelope the user functions return. */
+/** Reads the envelope the user functions return. */
 function readEnvelope(
   scope: string,
   result: { data: unknown; error: RpcError | null },
   fallback: string,
-): { ok: true; body: Record<string, unknown> } | Failure {
+): Envelope {
   if (result.error) {
-    return { ok: false, error: describeRpcError(scope, result.error, fallback) };
+    const described = describeRpcError(scope, result.error, fallback);
+    return { ok: false, error: described === fallback ? describeAuthError(result.error.message, fallback) : described };
   }
-  const body = asRecord(Array.isArray(result.data) ? result.data[0] : result.data);
-  if (!body || body.ok !== true) {
-    const message = typeof body?.error === "string" ? body.error.trim() : "";
-    return { ok: false, error: message || fallback };
-  }
-  return { ok: true, body };
+  return readAuthEnvelope(result.data, fallback);
 }
 
 const timeout = () => AbortSignal.timeout(RPC_TIMEOUT_MS);
@@ -79,8 +76,8 @@ export async function authenticatePosUser(
   }
 
   const session = parsePosSession({
-    user: outcome.body.user,
-    token: outcome.body.session_token,
+    user: envelopeUser(outcome.body),
+    token: envelopeToken(outcome.body),
     signed_in_at: new Date().toISOString(),
   });
   if (!session) {
@@ -135,14 +132,15 @@ export async function createPosUser(
       p_password: input.password,
       p_full_name: cleanFullName(input.fullName),
       p_role: input.role,
-      p_permissions: input.permissions ? normalizePermissions(input.permissions, input.role) : null,
+      p_permissions: normalizePermissions(input.permissions, input.role),
     })
     .abortSignal(timeout());
   const outcome = readEnvelope("create_pos_user", result, "تعذر إنشاء المستخدم.");
   if (!outcome.ok) {
     return outcome;
   }
-  return { ok: true, id: typeof outcome.body.id === "string" ? outcome.body.id : "" };
+  const { id } = envelopeUser(outcome.body);
+  return { ok: true, id: typeof id === "string" ? id : "" };
 }
 
 export async function updatePosUser(

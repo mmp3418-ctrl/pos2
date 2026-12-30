@@ -78,11 +78,26 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** Accepts a map of flags, a list of granted keys, or either as JSON text. */
+function permissionFlags(value: unknown): Record<string, unknown> {
+  if (typeof value === "string") {
+    try {
+      return permissionFlags(JSON.parse(value) as unknown);
+    } catch {
+      return {};
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0 ? {} : Object.fromEntries(PERMISSION_KEYS.map((key) => [key, value.includes(key)]));
+  }
+  return asRecord(value) ?? {};
+}
+
 export function normalizePermissions(value: unknown, role: UserRole): PosPermissions {
   if (role === "admin") {
     return { ...ADMIN_PERMISSIONS };
   }
-  const source = asRecord(value) ?? {};
+  const source = permissionFlags(value);
   return Object.fromEntries(
     PERMISSION_KEYS.map((key) => [
       key,

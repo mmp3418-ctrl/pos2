@@ -6,10 +6,12 @@ import {
   type EnabledRoutes,
 } from "@/lib/settings/enabled-routes";
 import {
-  SETTINGS_COLUMN_ALIASES,
   localSettingsOverlay,
   readLocalSettings,
+  readSetting,
+  settingsColumn,
 } from "@/lib/settings/local-store";
+import { normalizeCurrencyCode } from "@/lib/settings/currency";
 import {
   DEFAULT_STORE_OPTIONS,
   normalizeStoreOptions,
@@ -99,7 +101,7 @@ export const DEFAULT_STORE_SETTINGS: LiveStoreSettings = {
 };
 
 function asString(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
+  return typeof value === "string" && value.trim() ? value : null;
 }
 
 function asNumber(value: unknown, fallback: number): number {
@@ -129,6 +131,7 @@ export function withSettingsDefaults(settings: LiveStoreSettings): LiveStoreSett
     ...DEFAULT_STORE_SETTINGS,
     ...settings,
     ...normalizeStoreOptions(settings),
+    currency_code: normalizeCurrencyCode(settings.currency_code),
     color_mode: isColorMode(settings.color_mode) ? settings.color_mode : DEFAULT_COLOR_MODE,
   };
 }
@@ -138,9 +141,9 @@ export function mapSettingsRow(source: Record<string, unknown>): LiveStoreSettin
   const tracked =
     parseSetupFlag(source.setup_completed) !== null && "setup_recreate_admin" in source;
   const row: Record<string, unknown> = { ...source };
-  for (const [key, alias] of Object.entries(SETTINGS_COLUMN_ALIASES)) {
-    if (!(key in row) && alias in row) {
-      row[key] = row[alias];
+  for (const key of Object.keys(DEFAULT_STORE_SETTINGS)) {
+    if (!(key in row) && settingsColumn(key, source)) {
+      row[key] = readSetting(key, source);
     }
   }
   const overlay = localSettingsOverlay(source, readLocalSettings());
@@ -166,10 +169,7 @@ export function mapSettingsRow(source: Record<string, unknown>): LiveStoreSettin
       asString(row.name)?.trim() ||
       DEFAULT_STORE_SETTINGS.store_name,
     logo_url: asString(row.logo_url),
-    currency_code:
-      asString(row.currency_code)?.trim() ||
-      asString(row.currency)?.trim() ||
-      DEFAULT_STORE_SETTINGS.currency_code,
+    currency_code: normalizeCurrencyCode(asString(row.currency_code) ?? asString(row.currency)),
     locale: asString(row.locale)?.trim() || DEFAULT_STORE_SETTINGS.locale,
     timezone: asString(row.timezone)?.trim() || DEFAULT_STORE_SETTINGS.timezone,
     phone: asString(row.phone),
@@ -247,6 +247,7 @@ export type StoreSettingsUpdate = Partial<StoreOptions> & {
   enabled_routes?: EnabledRoutes;
   theme_palette?: ThemePalette;
   theme_accent?: string;
+  hardware_config?: Record<string, unknown>;
 };
 
 /** Returns a message for the first invalid value, or null. */

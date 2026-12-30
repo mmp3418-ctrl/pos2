@@ -1,4 +1,5 @@
 import { fixed } from "@/lib/offline/amounts";
+import { adaptColumns } from "@/lib/offline/columns";
 import { remapItem } from "@/lib/offline/mirror";
 import type { OperationPayloads, SyncItem } from "@/lib/offline/operations";
 import type { Outcome } from "@/lib/offline/queue";
@@ -67,27 +68,14 @@ async function firstKnown(candidates: Array<[string, Fields, boolean]>): Promise
   throw failure(last ?? { data: null, error: null, status: 404 });
 }
 
-const ALIASES: Partial<Record<MirroredTable, Record<string, string>>> = {
-  expenses: { notes: "note" },
-  customers: { notes: "note" },
-  shifts: { cashier_id: "user_id" },
-  stock_movements: { movement_type: "type", qty: "qty_change", notes: "note" },
-};
-
 /** Writes a row, dropping or renaming columns this database does not have. */
 async function adaptive(table: MirroredTable, row: Fields, write: (row: Fields) => PromiseLike<unknown>): Promise<RemoteResponse> {
   const current = Object.fromEntries(Object.entries(row).filter(([, v]) => v !== undefined));
   for (;;) {
     const response = await send(write(current));
-    const missing = response.error?.code === "PGRST204" ? /'([^']+)' column/.exec(response.error.message ?? "")?.[1] : undefined;
-    if (!missing || !(missing in current) || missing === "id") {
+    if (!response.error || !adaptColumns(table, current, response.error)) {
       return response;
     }
-    const alias = ALIASES[table]?.[missing];
-    if (alias && !(alias in current)) {
-      current[alias] = current[missing];
-    }
-    delete current[missing];
   }
 }
 
@@ -103,7 +91,7 @@ async function insertOnce(table: MirroredTable, id: string, fields: Fields): Pro
   const upsert = (row: Fields, onConflict: string) =>
     adaptive(table, row, (body) => db().from(table).upsert(body, { onConflict, ignoreDuplicates: true }).abortSignal(deadline()));
   let response = await upsert({ ...fields, id, client_sync_id: id }, "client_sync_id");
-  if (response.error?.code === "42P10") {
+  if (response.error?.code === "42P10" || (response.error?.code === "42703" && response.error.message?.includes("client_sync_id"))) {
     response = await upsert({ ...fields, id, client_sync_id: id }, "id");
   }
   if (response.error && !(response.error.code === "23505" && (await exists(table, id)))) {
@@ -155,7 +143,7 @@ async function openShiftLegacy(p: OperationPayloads["shift_open"]): Promise<stri
   return p.id;
 }
 
-async function closeShiftLegacy(p: OperationPayloads["shift_close"]): Promise<void> {
+async function closeShiftLegacy(p: OperationPayloads["shift_close"], local: Fields): Promise<void> {
   const shift = await findRow("shifts", p.id);
   if (!shift) {
     throw new Stop({ status: "failed", error: "الوردية غير موجودة في قاعدة البيانات." });
@@ -163,10 +151,31 @@ async function closeShiftLegacy(p: OperationPayloads["shift_close"]): Promise<vo
   if (shift.status === "closed") {
     return;
   }
-  await firstKnown([
-    ["close_shift", { p_shift_id: p.id, p_closing_cash: p.closing_cash, p_notes: p.notes }, true],
-    ["close_shift", { p_shift_id: p.id, p_actual_cash: p.closing_cash }, true],
-  ]);
+  for (const args of [{ p_shift_id: p.id, p_closing_cash: p.closing_cash, p_notes: p.notes }, { p_shift_id: p.id, p_actual_cash: p.closing_cash }]) {
+    const response = await rpc("close_shift", args);
+    if (!response.error) {
+      return;
+    }
+    if (!isMissingFunction(response)) {
+      throw failure(response);
+    }
+  }
+  // Only the compact schema, which has no closing function, is written directly.
+  if (!("opened_by" in shift) || "cashier_id" in shift) {
+    throw failure({ data: null, error: { code: "PGRST202" }, status: 404 });
+  }
+  const totals = Object.fromEntries(["expected_cash", "difference", "sales_total"].filter((key) => key in shift && local[key] != null).map((key) => [key, local[key]]));
+  const response = await adaptive(
+    "shifts",
+    { ...totals, status: "closed", closing_cash: p.closing_cash, closed_at: p.closed_at, ...(p.notes ? { notes: p.notes } : {}) },
+    (body) => db().from("shifts").update(body).eq("id", p.id).eq("status", "open").select("id").abortSignal(deadline()),
+  );
+  if (response.error) {
+    throw failure(response);
+  }
+  if ((!Array.isArray(response.data) || response.data.length === 0) && (await findRow("shifts", p.id))?.status !== "closed") {
+    throw new Stop({ status: "failed", error: "تعذر إغلاق الوردية في قاعدة البيانات." });
+  }
 }
 
 async function saleRow(id: string): Promise<Fields> {
@@ -231,7 +240,17 @@ async function keyedOperation(key: string, kind: string, payload: Fields, legacy
 const synced = (result: Fields | null = null, ids?: Record<string, string>): Sent => ({ outcome: { status: "synced", result }, ids });
 const mapping = (local: string, remote: unknown) => (typeof remote === "string" && remote && remote !== local ? { [local]: remote } : undefined);
 
-async function dispatch(item: SyncItem): Promise<Sent> {
+const OWN_FUNCTION = new Set<SyncItem["kind"]>(["shift_open", "shift_close", "sale_complete"]);
+
+async function dispatchFull(item: SyncItem): Promise<Sent> {
+  const result = asFields(await must(db().rpc("sync_operation", { p_key: item.id, p_kind: item.kind, p_payload: item.payload }).abortSignal(deadline())));
+  return synced(result, mapping(item.id, result.refund_id ?? result.payment_id ?? result.purchase_id ?? result.id));
+}
+
+async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
+  if (full && !OWN_FUNCTION.has(item.kind)) {
+    return dispatchFull(item);
+  }
   switch (item.kind) {
     case "product_create": {
       const p = item.payload;
@@ -297,7 +316,7 @@ async function dispatch(item: SyncItem): Promise<Sent> {
         if (!isMissingFunction(response)) {
           throw failure(response);
         }
-        await closeShiftLegacy(p);
+        await closeShiftLegacy(p, item.effects[0]?.set ?? {});
       }
       return synced(asFields(response.data));
     }
@@ -334,13 +353,30 @@ async function dispatch(item: SyncItem): Promise<Sent> {
       await insertOnce("expenses", id, { ...fields, created_by: item.actor_id });
       return synced();
     }
+    case "supplier_create":
+      await insertOnce("suppliers", item.payload.id, { is_active: true, ...item.payload.fields, balance: 0 });
+      return synced();
+    case "supplier_payment": {
+      const p = item.payload;
+      const result = asFields(await firstKnown([
+        ["record_supplier_payment", { p_supplier_id: p.supplier_id, p_amount: p.amount, p_payment_method: p.payment_method, p_note: p.note }, false],
+      ]));
+      return synced(result, mapping(item.id, result.payment_id));
+    }
+    case "purchase_complete": {
+      const p = item.payload;
+      const result = asFields(await firstKnown([
+        ["complete_purchase", { p_supplier_id: p.supplier_id, p_paid_amount: p.paid_amount, p_payment_method: p.payment_method, p_items: p.items }, false],
+      ]));
+      return synced(result, mapping(item.id, result.purchase_id));
+    }
   }
 }
 
 /** Sends one queued operation to the database. */
-export async function sendOperation(item: SyncItem, ids: MirrorMeta["ids"]): Promise<Sent> {
+export async function sendOperation(item: SyncItem, ids: MirrorMeta["ids"], full = false): Promise<Sent> {
   try {
-    return await dispatch(remapItem(item, ids));
+    return await dispatch(remapItem(item, ids), full);
   } catch (error) {
     if (error instanceof Stop) {
       return { outcome: error.outcome };

@@ -24,10 +24,10 @@ export function normalizeRow(table: MirroredTable, raw: Raw): Row {
       return {
         ...row,
         category_id: raw.category_id ?? null,
-        barcode: raw.barcode ?? null,
-        sku: raw.sku ?? null,
+        barcode: raw.barcode || null,
+        sku: raw.sku || null,
         cost_price: amount(raw.cost_price),
-        sale_price: amount(raw.sale_price),
+        sale_price: amount(pick(raw, "sale_price", "sell_price")),
         wholesale_price: amount(raw.wholesale_price),
         stock_qty: amount(raw.stock_qty),
         min_stock_alert: amount(raw.min_stock_alert),
@@ -38,7 +38,7 @@ export function normalizeRow(table: MirroredTable, raw: Raw): Row {
     case "suppliers":
       return {
         ...row,
-        phone: raw.phone ?? null,
+        phone: raw.phone || null,
         address: raw.address ?? null,
         notes: raw.notes ?? null,
         balance: amount(raw.balance),
@@ -50,16 +50,20 @@ export function normalizeRow(table: MirroredTable, raw: Raw): Row {
         ...row,
         cashier_id: owner,
         user_id: owner,
+        opened_by: owner,
         opening_cash: amount(raw.opening_cash),
         closing_cash: pick(raw, "closing_cash", "actual_cash"),
-        notes: raw.notes ?? null,
+        notes: raw.notes || null,
       };
     }
     case "sales": {
       const owner = pick(raw, "cashier_id", "created_by");
-      const remaining = raw.remaining_amount ?? decimal(Math.max(0, fixed(raw.total) - fixed(raw.paid_amount)));
+      const paid = "paid_amount" in raw ? raw.paid_amount : raw.total;
+      const remaining = raw.remaining_amount ?? decimal(Math.max(0, fixed(raw.total) - fixed(paid)));
       return {
         ...row,
+        ...("paid_amount" in raw ? {} : { paid_amount: amount(paid) }),
+        status: raw.status ?? "paid",
         invoice_number: String(raw.invoice_number ?? ""),
         customer_id: raw.customer_id ?? null,
         shift_id: raw.shift_id ?? null,
@@ -71,22 +75,35 @@ export function normalizeRow(table: MirroredTable, raw: Raw): Row {
     case "sale_items":
       return { ...row, line_total: amount(pick(raw, "line_total", "total")) };
     case "expenses":
-      return { ...row, notes: pick(raw, "notes", "note"), shift_id: raw.shift_id ?? null };
+      return { ...row, category: pick(raw, "category", "title") ?? "", notes: pick(raw, "notes", "note") || null, shift_id: raw.shift_id ?? null };
+    case "purchases": {
+      const paid = pick(raw, "paid_amount", "total");
+      return {
+        ...row,
+        invoice_number: String(raw.invoice_number ?? ""),
+        supplier_id: raw.supplier_id ?? null,
+        paid_amount: amount(paid),
+        remaining_amount: amount(raw.remaining_amount ?? decimal(Math.max(0, fixed(raw.total) - fixed(paid)))),
+        payment_method: raw.payment_method ?? "cash",
+        status: raw.status ?? "paid",
+      };
+    }
     case "payments": {
       const linked = raw.entity_type === "customer" ? raw.entity_id : null;
       return {
         ...row,
         customer_id: raw.customer_id ?? linked ?? null,
         sale_id: raw.sale_id ?? null,
+        payment_method: pick(raw, "payment_method", "method"),
         notes: pick(raw, "notes", "note"),
       };
     }
     case "stock_movements": {
-      const type = pick(raw, "movement_type", "type");
+      const type = pick(raw, "movement_type", "type", "reason");
       return {
         ...row,
         movement_type: type === "return" ? "sale_return" : type,
-        qty: amount(pick(raw, "qty", "qty_change")),
+        qty: amount(pick(raw, "qty", "qty_change", "delta_qty")),
         notes: pick(raw, "notes", "note"),
       };
     }

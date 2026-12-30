@@ -3,6 +3,7 @@ import { decimal, fixed, isDecimal, lineTotal, roundDiv } from "@/lib/offline/am
 import { EffectLog, type Effect } from "@/lib/offline/effects";
 import type { MirroredTable, Row, Tables } from "@/lib/offline/tables";
 import type { MutationName } from "@/lib/sync/domains";
+import { normalizeBarcodeInput } from "@/lib/utils";
 import type { UserRole } from "@/types/database";
 
 type Fields = Record<string, unknown>;
@@ -35,6 +36,15 @@ export type OperationPayloads = {
   customer_update: { id: string; fields: Fields };
   customer_payment: { customer_id: string; amount: string; payment_method: string; note: string | null };
   expense_create: { id: string; shift_id: string | null; category: string; amount: string; notes: string | null; created_at: string };
+  supplier_create: { id: string; fields: Fields };
+  supplier_payment: { supplier_id: string; amount: string; payment_method: string; note: string | null };
+  purchase_complete: {
+    supplier_id: string | null;
+    paid_amount: string;
+    payment_method: string;
+    items: Array<{ product_id: string; qty: string; unit_cost: string }>;
+    created_at: string;
+  };
 };
 
 export type OperationKind = keyof OperationPayloads;
@@ -80,6 +90,9 @@ export const OPERATION_MUTATION: Record<OperationKind, MutationName> = {
   customer_update: "save_customer",
   customer_payment: "record_customer_payment",
   expense_create: "save_expense",
+  supplier_create: "save_supplier",
+  supplier_payment: "record_supplier_payment",
+  purchase_complete: "complete_purchase",
 };
 
 export class OperationRejected extends Error {}
@@ -114,6 +127,7 @@ function requireAdmin(actor: Actor, message: string): void {
 }
 
 const ADMIN_PRODUCTS = "إضافة المنتجات وتعديلها متاحة للمدير فقط.";
+const ADMIN_PURCHASES = "المشتريات والموردون متاحون للمدير فقط.";
 const OPENING_NOTE = "رصيد افتتاحي عند إنشاء الصنف";
 
 function moveStock(
@@ -154,9 +168,15 @@ function checkProduct(log: EffectLog, id: string, fields: Fields): void {
       money(fields[key], "أدخل أسعارًا وكميات صحيحة.");
     }
   }
-  const barcode = text(fields.barcode);
-  if (barcode && log.all("products").some((row) => row.id !== id && text(row.barcode) === barcode)) {
+  const taken = (key: "barcode" | "sku") => {
+    const code = normalizeBarcodeInput(text(fields[key]));
+    return code !== "" && log.all("products").some((row) => row.id !== id && normalizeBarcodeInput(text(row[key])) === code);
+  };
+  if (taken("barcode")) {
     reject("هذا الباركود مستخدم لصنف آخر.");
+  }
+  if (taken("sku")) {
+    reject("رمز الصنف (SKU) مستخدم لصنف آخر.");
   }
   if (fields.category_id) {
     need(log, "categories", fields.category_id, "التصنيف غير موجود.");
@@ -172,10 +192,11 @@ function checkCategory(log: EffectLog, id: string, name: string): void {
   }
 }
 
+const shiftSales = (log: EffectLog, shift: Row) =>
+  log.all("sales").filter((sale) => sale.shift_id === shift.id && !["void", "draft"].includes(String(sale.status)));
+
 export function expectedCash(log: EffectLog, shift: Row): number {
-  const sales = log
-    .all("sales")
-    .filter((sale) => sale.shift_id === shift.id && !["void", "draft"].includes(String(sale.status)))
+  const sales = shiftSales(log, shift)
     .filter((sale) => sale.payment_method === "cash" || sale.payment_method === "mixed")
     .reduce((sum, sale) => sum + fixed(sale.paid_amount), 0);
   const expenses = log
@@ -229,6 +250,7 @@ function planSale(log: EffectLog, ctx: PlanContext, p: OperationPayloads["sale_c
     subtotal += total;
     log.insert("sale_items", {
       id: ctx.newId(),
+      client_sync_id: `${ctx.id}:${productId}`,
       sale_id: p.id,
       product_id: productId,
       qty: decimal(line.qty),
@@ -251,6 +273,7 @@ function planSale(log: EffectLog, ctx: PlanContext, p: OperationPayloads["sale_c
   log.insert("sales", {
     id: p.id,
     idempotency_key: ctx.id,
+    client_sync_id: ctx.id,
     invoice_number: localInvoiceNumber(p.id),
     customer_id: p.customer_id,
     shift_id: p.shift_id,
@@ -410,6 +433,91 @@ function planPayment(log: EffectLog, ctx: PlanContext, p: OperationPayloads["cus
   return String(customer.name);
 }
 
+function planPurchase(log: EffectLog, ctx: PlanContext, p: OperationPayloads["purchase_complete"]): void {
+  if (p.items.length === 0) {
+    reject("أضف صنفًا واحدًا على الأقل.");
+  }
+  if (!["cash", "card", "transfer", "credit", "mixed"].includes(p.payment_method)) {
+    reject("طريقة دفع الشراء غير صالحة.");
+  }
+  if (p.supplier_id && need(log, "suppliers", p.supplier_id, "المورد غير موجود أو غير نشط.").is_active === false) {
+    reject("المورد غير موجود أو غير نشط.");
+  }
+  let total = 0;
+  for (const item of p.items) {
+    const qty = money(item.qty, "كمية الشراء غير صالحة.", false);
+    const cost = money(item.unit_cost, "تكلفة الشراء غير صالحة.");
+    total += lineTotal(cost, qty);
+    moveStock(log, ctx, item.product_id, qty, "purchase", { type: "purchase", id: ctx.id, notes: "توريد مشتريات" });
+    log.update("products", item.product_id, { cost_price: decimal(cost) });
+  }
+  const paid = money(p.paid_amount, "المبلغ المدفوع غير صالح.");
+  if (paid > total) {
+    reject("المبلغ المدفوع لا يمكن أن يتجاوز إجمالي الشراء.");
+  }
+  if (paid < total && !p.supplier_id) {
+    reject("الشراء الآجل يتطلب تحديد مورد.");
+  }
+  log.insert("purchases", {
+    id: ctx.id,
+    client_sync_id: ctx.id,
+    invoice_number: localInvoiceNumber(ctx.id),
+    supplier_id: p.supplier_id,
+    created_by: ctx.actor.id,
+    subtotal: decimal(total),
+    total: decimal(total),
+    paid_amount: decimal(paid),
+    remaining_amount: decimal(total - paid),
+    payment_method: p.payment_method,
+    status: paid === total ? "paid" : paid === 0 ? "issued" : "partially_paid",
+    created_at: p.created_at,
+  });
+  if (p.supplier_id && paid < total) {
+    log.update("suppliers", p.supplier_id, {}, { balance: total - paid });
+  }
+}
+
+function planSupplierPayment(log: EffectLog, ctx: PlanContext, p: OperationPayloads["supplier_payment"]): string {
+  const supplier = need(log, "suppliers", p.supplier_id, "المورد غير موجود.");
+  if (!["cash", "card", "transfer"].includes(p.payment_method)) {
+    reject("طريقة السداد غير صالحة.");
+  }
+  const amount = money(p.amount, "مبلغ السداد يجب أن يكون أكبر من صفر.", false);
+  if (amount > fixed(supplier.balance)) {
+    reject("مبلغ السداد يتجاوز رصيد المورد الحالي.");
+  }
+  log.insert("payments", {
+    id: ctx.id,
+    sale_id: null,
+    customer_id: null,
+    supplier_id: supplier.id,
+    amount: decimal(amount),
+    payment_method: p.payment_method,
+    direction: "out",
+    created_by: ctx.actor.id,
+    notes: p.note,
+    created_at: ctx.now,
+  });
+  log.update("suppliers", supplier.id, {}, { balance: -amount });
+  const open = log
+    .all("purchases")
+    .filter((row) => row.supplier_id === supplier.id && fixed(row.remaining_amount) > 0)
+    .filter((row) => !["void", "draft", "refunded"].includes(String(row.status)))
+    .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.id.localeCompare(b.id));
+  const applied = allocateCustomerPayment(open.map((row) => fixed(row.remaining_amount)), amount);
+  open.forEach((row, index) => {
+    if (applied[index] > 0) {
+      log.update(
+        "purchases",
+        row.id,
+        { status: applied[index] === fixed(row.remaining_amount) ? "paid" : "partially_paid" },
+        { paid_amount: applied[index], remaining_amount: -applied[index] },
+      );
+    }
+  });
+  return String(supplier.name);
+}
+
 export type Plan = { label: string; effects: Effect[]; creates: string[]; refs: string[] };
 
 /** Validates an operation against local data and applies it to `tables`. */
@@ -520,6 +628,7 @@ export function planOperation(tables: Tables, operation: Operation, ctx: PlanCon
         client_sync_id: p.id,
         cashier_id: p.user_id,
         user_id: p.user_id,
+        opened_by: p.user_id,
         status: "open",
         opening_cash: p.opening_cash,
         closing_cash: null,
@@ -547,6 +656,7 @@ export function planOperation(tables: Tables, operation: Operation, ctx: PlanCon
         closing_cash: decimal(closing),
         expected_cash: decimal(expected),
         difference: decimal(closing - expected),
+        sales_total: decimal(shiftSales(log, shift).reduce((sum, sale) => sum + fixed(sale.total), 0)),
         closed_at: p.closed_at,
         notes: p.notes,
       });
@@ -618,6 +728,40 @@ export function planOperation(tables: Tables, operation: Operation, ctx: PlanCon
       log.insert("expenses", { ...p, client_sync_id: p.id, created_by: actor.id });
       refs.push(p.shift_id);
       label = `مصروف: ${p.category}`;
+      break;
+    }
+    case "supplier_create": {
+      const p = operation.payload;
+      requireAdmin(actor, ADMIN_PURCHASES);
+      if (!text(p.fields.name)) {
+        reject("أدخل اسم المورد.");
+      }
+      log.insert("suppliers", {
+        phone: null,
+        address: null,
+        notes: null,
+        is_active: true,
+        ...p.fields,
+        id: p.id,
+        client_sync_id: p.id,
+        balance: decimal(0),
+        created_at: now,
+      });
+      label = `إضافة مورد: ${text(p.fields.name)}`;
+      break;
+    }
+    case "supplier_payment": {
+      requireAdmin(actor, ADMIN_PURCHASES);
+      label = `سداد مورد: ${planSupplierPayment(log, ctx, operation.payload)}`;
+      refs.push(operation.payload.supplier_id);
+      break;
+    }
+    case "purchase_complete": {
+      const p = operation.payload;
+      requireAdmin(actor, ADMIN_PURCHASES);
+      planPurchase(log, ctx, p);
+      refs.push(p.supplier_id, ...p.items.map((item) => item.product_id));
+      label = `فاتورة شراء ${localInvoiceNumber(ctx.id)}`;
       break;
     }
   }

@@ -157,7 +157,8 @@ export function ProductsWorkspace({
       const barcodeMatch = product.barcode
         ? normalizeBarcodeInput(product.barcode).includes(normalizedQuery)
         : false;
-      return nameMatch || barcodeMatch;
+      const skuMatch = product.sku ? normalizeBarcodeInput(product.sku).includes(normalizedQuery) : false;
+      return nameMatch || barcodeMatch || skuMatch;
     });
   }, [categoryId, liveProducts, lowStockMilli, lowStockOnly, search, statusFilter]);
 

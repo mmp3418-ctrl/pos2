@@ -36,6 +36,7 @@ type FormState = {
   name: string;
   categoryId: string;
   barcode: string;
+  sku: string;
   costPrice: string;
   salePrice: string;
   wholesalePrice: string;
@@ -55,6 +56,7 @@ function buildInitialState(
       name: "",
       categoryId: "",
       barcode: generateBarcode(barcodePrefix),
+      sku: "",
       costPrice: minorToDecimalString(0, scale),
       salePrice: minorToDecimalString(0, scale),
       wholesalePrice: minorToDecimalString(0, scale),
@@ -68,6 +70,7 @@ function buildInitialState(
     name: product.name,
     categoryId: product.category_id ?? "",
     barcode: product.barcode ?? "",
+    sku: product.sku ?? "",
     costPrice: minorToDecimalString(product.cost_price_minor, scale),
     salePrice: minorToDecimalString(product.sale_price_minor, scale),
     wholesalePrice: minorToDecimalString(product.wholesale_price_minor, scale),
@@ -183,6 +186,8 @@ export function ProductFormModal({
         name,
         category_id: form.categoryId || null,
         barcode,
+        // Left out when unchanged so an untouched code is never rewritten.
+        ...(normalizeBarcodeInput(form.sku) === normalizeBarcodeInput(product?.sku ?? "") ? {} : { sku: form.sku }),
         cost_price: minorToDecimalString(costMinor, scale),
         sale_price: minorToDecimalString(saleMinor, scale),
         wholesale_price: minorToDecimalString(wholesaleMinor, scale),
@@ -300,6 +305,18 @@ export function ProductFormModal({
                   إعادة التوليد
                 </button>
               </div>
+            </label>
+
+            <label className="space-y-2 text-sm">
+              <span className="font-medium">رمز الصنف (SKU)</span>
+              <input
+                dir="ltr"
+                value={form.sku}
+                maxLength={64}
+                placeholder="اختياري، مثل ABC-100"
+                onChange={(event) => setForm((current) => ({ ...current, sku: event.target.value }))}
+                className="app-field"
+              />
             </label>
 
             <div className="grid gap-4 sm:grid-cols-2">
