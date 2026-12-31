@@ -1,3 +1,4 @@
+import { isBackingOff, nextRetry } from "@/lib/offline/durable/backoff";
 import { applyEffect } from "@/lib/offline/effects";
 import type { SyncItem } from "@/lib/offline/operations";
 import type { MirroredTable, Row, Tables } from "@/lib/offline/tables";
@@ -56,6 +57,9 @@ export type DrainHandlers = {
   allowed: (item: SyncItem) => boolean;
   wait: (ms: number) => Promise<void>;
   now: () => string;
+  /** Stop at an operation whose backoff has not passed. */
+  respectBackoff?: boolean;
+  jitter?: () => number;
 };
 
 const MAX_ATTEMPTS = 3;
@@ -78,7 +82,7 @@ export async function drainQueue(items: SyncItem[], handlers: DrainHandlers): Pr
       continue;
     }
 
-    if (handlers.offline?.()) {
+    if (handlers.offline?.() || (handlers.respectBackoff && isBackingOff(original, Date.parse(handlers.now())))) {
       return { synced, interrupted: true };
     }
 
@@ -100,7 +104,13 @@ export async function drainQueue(items: SyncItem[], handlers: DrainHandlers): Pr
         }
       }
       item = { ...item, attempts: item.attempts + 1 };
-      outcome = await handlers.send(item);
+      try {
+        outcome = await handlers.send(item);
+      } catch (error) {
+        console.error("sending a queued operation failed", item.kind, error);
+        const safe = handlers.repeatable?.(item) ?? false;
+        outcome = { status: "retry", error: "تعذر إكمال الإرسال. ستتم إعادة المحاولة تلقائيًا.", uncertain: !safe };
+      }
       if (outcome.status !== "retry" || outcome.uncertain || outcome.final) {
         break;
       }
@@ -108,12 +118,18 @@ export async function drainQueue(items: SyncItem[], handlers: DrainHandlers): Pr
 
     if (outcome.status === "synced") {
       synced += 1;
-      await handlers.save({ ...item, status: "synced", error: null, uncertain: false, synced_at: handlers.now(), result: outcome.result ?? null });
+      await handlers.save({ ...item, status: "synced", error: null, uncertain: false, next_retry_at: null, synced_at: handlers.now(), result: outcome.result ?? null });
     } else if (outcome.status === "retry") {
-      await handlers.save({ ...item, status: outcome.uncertain ? "conflict" : "pending", error: outcome.error, uncertain: outcome.uncertain === true });
+      await handlers.save({
+        ...item,
+        ...nextRetry(item, handlers.now(), handlers.jitter?.() ?? 0),
+        status: outcome.uncertain ? "conflict" : "pending",
+        error: outcome.error,
+        uncertain: outcome.uncertain === true,
+      });
       return { synced, interrupted: true };
     } else {
-      await handlers.save({ ...item, status: outcome.status, error: outcome.error, uncertain: outcome.uncertain === true });
+      await handlers.save({ ...item, status: outcome.status, error: outcome.error, uncertain: outcome.uncertain === true, next_retry_at: null });
       hold(item);
     }
   }
@@ -137,7 +153,8 @@ export function recordedRoot(item: SyncItem, rows: readonly Row[]): Row | undefi
   if (!root) {
     return undefined;
   }
-  return rows.find((row) => row.id === root.id || row.id === item.id || row.idempotency_key === item.id || row.client_sync_id === item.id);
+  const key = item.idempotency_key || item.id;
+  return rows.find((row) => row.id === root.id || row.id === item.id || row.idempotency_key === key || row.client_sync_id === key);
 }
 
 /**

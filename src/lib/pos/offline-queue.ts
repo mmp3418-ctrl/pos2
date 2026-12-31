@@ -1,6 +1,9 @@
 import { idbGet, idbSet, IDB_KEYS } from "@/lib/cache/idb";
 import { instanceScoped } from "@/lib/instance";
-import { readOfflineSalesQueue } from "@/lib/offline-db";
+import { offlineWritesFrozen, readOfflineSalesQueue } from "@/lib/offline-db";
+import { scheduleBackgroundSync } from "@/lib/offline/durable/background-sync";
+import { requestPersistentStorage } from "@/lib/offline/durable/persistence";
+import { makeEnvelope, newest, nextRev, readLocalReplica, readReplicas, writeReplicas } from "@/lib/offline/durable/replicas";
 import type { CartItem, CompletedReceipt, InvoiceIdentitySnapshot } from "@/lib/pos/types";
 import type { CompleteSaleInstantArgs, PaymentMethod } from "@/types/database";
 
@@ -12,6 +15,9 @@ export type OfflineSaleStatus = "pending" | "syncing" | "failed" | "synced";
 export type QueuedOfflineSale = {
   id: string;
   idempotency_key: string;
+  client_sync_id?: string;
+  retry_count?: number;
+  next_retry_at?: string | null;
   queued_at: string;
   status: OfflineSaleStatus;
   error: string | null;
@@ -31,7 +37,7 @@ function isPaymentMethod(
   return value === "cash" || value === "card" || value === "transfer" || value === "mixed";
 }
 
-function isQueuedSale(value: unknown): value is QueuedOfflineSale {
+export function isQueuedSale(value: unknown): value is QueuedOfflineSale {
   if (!value || typeof value !== "object") {
     return false;
   }
@@ -55,10 +61,13 @@ function isQueuedSale(value: unknown): value is QueuedOfflineSale {
   );
 }
 
-function normalizeQueuedSale(sale: QueuedOfflineSale): QueuedOfflineSale {
+export function normalizeQueuedSale(sale: QueuedOfflineSale): QueuedOfflineSale {
+  const key = sale.idempotency_key || sale.id;
   return {
     ...sale,
-    idempotency_key: sale.idempotency_key || sale.id,
+    idempotency_key: key,
+    client_sync_id: sale.client_sync_id || key,
+    retry_count: Number.isInteger(sale.retry_count) ? sale.retry_count : 0,
   };
 }
 
@@ -70,56 +79,100 @@ function notifyQueueChange(): void {
   window.dispatchEvent(new Event(OFFLINE_QUEUE_EVENT));
 }
 
+const parseSales = (value: unknown): QueuedOfflineSale[] =>
+  Array.isArray(value) ? value.filter(isQueuedSale).map(normalizeQueuedSale) : [];
+
+// Read back only when web storage refused the latest list, which the backup copies then hold.
+let overflow: QueuedOfflineSale[] | null = null;
+
+function readWeb(): QueuedOfflineSale[] | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? parseSales(parsed) : null;
+  } catch (error) {
+    console.warn("saved sales unreadable", error);
+    return null;
+  }
+}
+
 export function loadOfflineSales(): QueuedOfflineSale[] {
   if (typeof window === "undefined") {
     return [];
   }
+  return overflow ?? readWeb() ?? parseSales(readLocalReplica("legacy")?.data);
+}
 
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      return [];
-    }
-
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed.filter(isQueuedSale).map(normalizeQueuedSale);
-  } catch {
-    return [];
+async function persist(sales: QueuedOfflineSale[]): Promise<boolean> {
+  if (typeof window === "undefined" || offlineWritesFrozen()) {
+    return false;
   }
+  let web = true;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(sales));
+    overflow = null;
+  } catch (error) {
+    console.warn("sales not saved to web storage", error);
+    web = false;
+    overflow = sales;
+  }
+  const idb = idbSet(IDB_KEYS.offlineSales, sales);
+  const copies = writeReplicas(makeEnvelope("legacy", nextRev(readLocalReplica("legacy")?.rev), sales));
+  notifyQueueChange();
+  if (web) {
+    return true;
+  }
+  const [stored, held] = await Promise.all([idb, copies]);
+  return stored || held.length > 0;
 }
 
 export function saveOfflineSales(sales: QueuedOfflineSale[]): boolean {
-  if (typeof window === "undefined") {
+  if (typeof window === "undefined" || offlineWritesFrozen()) {
     return false;
   }
-
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(sales));
-    void idbSet(IDB_KEYS.offlineSales, sales);
-    notifyQueueChange();
-    return true;
-  } catch {
-    return false;
-  }
+  void persist(sales);
+  return overflow === null;
 }
 
-export function enqueueOfflineSale(sale: QueuedOfflineSale): boolean {
+const without = (sales: QueuedOfflineSale[], sale: QueuedOfflineSale) =>
+  sales.filter((entry) => entry.id !== sale.id && entry.idempotency_key !== sale.idempotency_key);
+
+/** Resolves true once at least one durable store holds the sale. */
+export async function enqueueOfflineSale(sale: QueuedOfflineSale): Promise<boolean> {
   const normalized = normalizeQueuedSale(sale);
-  const current = loadOfflineSales().filter(
-    (entry) =>
-      entry.id !== normalized.id &&
-      entry.idempotency_key !== normalized.idempotency_key,
-  );
-  return saveOfflineSales([...current, normalized]);
+  const before = loadOfflineSales();
+  const saved = await persist([...without(before, normalized), normalized]);
+  if (!saved) {
+    if (overflow) {
+      overflow = before;
+      notifyQueueChange();
+    }
+    return false;
+  }
+  void requestPersistentStorage();
+  void scheduleBackgroundSync();
+  return true;
+}
+
+/** Adds sales this device does not hold. Resolves with how many were added. */
+export async function importOfflineSales(sales: QueuedOfflineSale[]): Promise<number> {
+  const current = await hydrateOfflineSales();
+  const next = [...current];
+  for (const sale of sales.map(normalizeQueuedSale)) {
+    if (without(next, sale).length === next.length) {
+      next.push({ ...sale, status: "pending", error: null, next_retry_at: null });
+    }
+  }
+  const added = next.length - current.length;
+  if (added > 0 && !(await persist(next))) {
+    throw new Error("تعذر حفظ الفواتير على هذا الجهاز.");
+  }
+  return added;
 }
 
 export function updateOfflineSale(
   id: string,
-  patch: Partial<Pick<QueuedOfflineSale, "status" | "error" | "receipt">>,
+  patch: Partial<Pick<QueuedOfflineSale, "status" | "error" | "receipt" | "retry_count" | "next_retry_at">>,
 ): boolean {
   const next = loadOfflineSales().map((sale) =>
     sale.id === id ? { ...sale, ...patch } : sale,
@@ -127,6 +180,7 @@ export function updateOfflineSale(
   return saveOfflineSales(next);
 }
 
+/** Call only after the database confirmed the sale. */
 export function removeOfflineSale(id: string): boolean {
   return saveOfflineSales(loadOfflineSales().filter((sale) => sale.id !== id));
 }
@@ -139,22 +193,37 @@ export function pendingOfflineSales(sales = loadOfflineSales()): QueuedOfflineSa
 }
 
 export async function hydrateOfflineSales(): Promise<QueuedOfflineSale[]> {
-  const local = loadOfflineSales();
-  if (local.length > 0) {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  const local = overflow ?? readWeb();
+  if (local && local.length > 0) {
     void idbSet(IDB_KEYS.offlineSales, local);
+    if (!readLocalReplica("legacy")) {
+      void writeReplicas(makeEnvelope("legacy", nextRev(), local));
+    }
+    return local;
+  }
+
+  // The newest backup copy is authoritative, even when empty.
+  const copy = newest((await readReplicas<unknown>("legacy")).map((entry) => entry.copy));
+  if (copy) {
+    const sales = parseSales(copy.data);
+    if (!local || sales.length > 0) {
+      await persist(sales);
+    }
+    return sales;
+  }
+  if (local) {
     return local;
   }
 
   const stored =
     (await idbGet<unknown>(IDB_KEYS.offlineSales)) ??
     (await readOfflineSalesQueue<unknown>());
-  if (!Array.isArray(stored)) {
-    return [];
-  }
-
-  const sales = stored.filter(isQueuedSale).map(normalizeQueuedSale);
+  const sales = parseSales(stored);
   if (sales.length > 0) {
-    saveOfflineSales(sales);
+    await persist(sales);
   }
   return sales;
 }

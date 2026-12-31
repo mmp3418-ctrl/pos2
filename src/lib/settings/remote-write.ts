@@ -43,8 +43,9 @@ async function writeDirect(remote: SettingsRemote, row: SettingsPatch, columns: 
 export async function writeRemoteSettings(
   remote: SettingsRemote,
   changes: SettingsPatch,
-  options: { saved?: SettingsPatch; completed?: boolean } = {},
+  options: { saved?: SettingsPatch; completed?: boolean; key?: string } = {},
 ): Promise<SettingsWriteResult> {
+  const keys = options.key ? { idempotency_key: options.key, client_sync_id: options.key } : {};
   const before = await remote.read();
   if (!before) {
     const patch = guardSettingsPatch(changes, options.saved ?? {});
@@ -55,6 +56,7 @@ export async function writeRemoteSettings(
     const outcome = await remote.sync({
       ...toSettingsPayload({ ...saved, ...patch }),
       ...(options.completed ? { setup_completed: true } : {}),
+      ...keys,
       id: CANONICAL_SETTINGS_ID,
     });
     if (!outcome.ok) {
@@ -86,7 +88,7 @@ export async function writeRemoteSettings(
   const direct: SettingsPatch = { ...columns, ...(markDone ? { setup_completed: true } : {}) };
 
   if (managed) {
-    const outcome = await remote.sync({ ...toSettingsPayload(wanted), ...(typeof before.id === "string" ? { id: before.id } : {}) });
+    const outcome = await remote.sync({ ...toSettingsPayload(wanted), ...keys, ...(typeof before.id === "string" ? { id: before.id } : {}) });
     const settled = !outcome.ok && outcome.missing ? await writeDirect(remote, before, direct) : outcome;
     if (!settled.ok) {
       throw new Error(settled.error);

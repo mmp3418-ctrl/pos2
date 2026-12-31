@@ -53,13 +53,18 @@ export type Operation = { [K in OperationKind]: { kind: K; payload: OperationPay
 export type SyncStatus = "pending" | "syncing" | "synced" | "failed" | "conflict";
 
 export type SyncItem = Operation & {
-  /** Also the deduplication key sent to the database. */
   id: string;
+  /** Deduplication keys sent to the database. Absent on items queued by earlier versions, which used `id`. */
+  idempotency_key?: string;
+  client_sync_id?: string;
   seq: number;
   label: string;
   actor_id: string;
   status: SyncStatus;
   attempts: number;
+  /** Runs that ended in a temporary failure, and when the next automatic one is due. */
+  retry_count?: number;
+  next_retry_at?: string | null;
   error: string | null;
   created_at: string;
   synced_at?: string;

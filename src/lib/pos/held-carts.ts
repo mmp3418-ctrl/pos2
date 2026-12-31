@@ -34,7 +34,7 @@ function isCartItem(value: unknown): value is CartItem {
   );
 }
 
-function isHeldCart(value: unknown): value is HeldCart {
+export function isHeldCart(value: unknown): value is HeldCart {
   if (!value || typeof value !== "object") {
     return false;
   }

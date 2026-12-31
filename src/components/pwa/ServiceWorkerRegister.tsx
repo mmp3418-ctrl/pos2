@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { restorePosSession } from "@/lib/auth/pos-session";
 import { SERVICE_WORKER_URL, isInstanceWorker } from "@/lib/instance";
 import { DASHBOARD_ROUTES } from "@/lib/navigation/routes";
+import { requestPersistentStorage } from "@/lib/offline/durable/persistence";
 
 const REWARM_MS = 10 * 60_000;
 let warmed: { user: string; at: number } | null = null;
@@ -48,14 +49,14 @@ export function ServiceWorkerRegister() {
   const pathname = usePathname();
 
   useEffect(() => {
+    // Asks the browser not to evict queued operations under storage pressure.
+    void requestPersistentStorage();
     if (!("serviceWorker" in navigator)) {
       return;
     }
     navigator.serviceWorker
       .register(SERVICE_WORKER_URL, { scope: "/", updateViaCache: "none" })
       .catch((error: unknown) => console.warn("service worker registration failed", error));
-    // Asks the browser not to evict queued operations under storage pressure.
-    navigator.storage?.persist?.().catch((error: unknown) => console.warn("persistent storage unavailable", error));
     window.addEventListener("online", warm);
     return () => window.removeEventListener("online", warm);
   }, []);

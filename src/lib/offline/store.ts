@@ -1,5 +1,9 @@
 import { instanceScoped } from "@/lib/instance";
-import { OFFLINE_STORES, canUseIdb, offlineWritesFrozen, openOfflineDb } from "@/lib/offline-db";
+import { OFFLINE_STORES, beginTx, canUseIdb, offlineWritesFrozen, type LocalTx } from "@/lib/offline-db";
+import { makeEnvelope, nextRev, readReplicas, writeLocalReplica, writeReplicas, type Envelope } from "@/lib/offline/durable/replicas";
+import { buildSnapshot, compactSnapshot, parseMark, parseSnapshot, recoverable, retire, withSyncKeys, type QueueMark, type QueueSnapshot } from "@/lib/offline/durable/snapshot";
+import { applyEffect } from "@/lib/offline/effects";
+import { remapItem } from "@/lib/offline/ids";
 import type { SyncItem } from "@/lib/offline/operations";
 import { inOrder } from "@/lib/offline/queue";
 import { MIRRORED_TABLES, emptyTables, type MirroredTable, type Row, type Tables } from "@/lib/offline/tables";
@@ -62,7 +66,13 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
-async function load(tx: IDBTransaction, names: readonly MirroredTable[]): Promise<LocalState> {
+// Outside the "mirror." prefix, which signing out clears.
+const MARK_KEY = "durable.queue";
+const ALL = [OFFLINE_STORES.kv, OFFLINE_STORES.syncQueue, ...MIRRORED_TABLES];
+// Saving an operation waits this long for the slower backup copies.
+const BACKUP_WAIT_MS = 800;
+
+async function load(tx: LocalTx, names: readonly MirroredTable[]): Promise<LocalState> {
   const tables = emptyTables();
   const [queue, meta] = await Promise.all([
     request(tx.objectStore(OFFLINE_STORES.syncQueue).getAll() as IDBRequest<SyncItem[]>),
@@ -72,21 +82,117 @@ async function load(tx: IDBTransaction, names: readonly MirroredTable[]): Promis
       tables[name] = new Map(rows.map((row) => [row.id, row]));
     }),
   ]);
-  return { tables, queue: inOrder(queue), meta: { ...emptyMeta(), ...meta } };
+  return { tables, queue: inOrder(queue).map(withSyncKeys), meta: { ...emptyMeta(), ...meta } };
 }
+
+const loadMark = async (tx: LocalTx) => parseMark(await request(tx.objectStore(OFFLINE_STORES.kv).get(MARK_KEY)));
 
 export function localStoreAvailable(): boolean {
   return canUseIdb() && !offlineWritesFrozen();
 }
 
+async function readCopies(): Promise<Array<{ rev: number; data: QueueSnapshot }>> {
+  return (await readReplicas<QueueSnapshot>("queue")).flatMap(({ copy }) => (copy ? [{ rev: copy.rev, data: parseSnapshot(copy.data) }] : []));
+}
+
+/** Puts back operations the main store lost and refreshes outdated backup copies. */
+async function recover(): Promise<void> {
+  const copies = await readReplicas<QueueSnapshot>("queue");
+  const found = copies.flatMap(({ copy }) => (copy ? [{ rev: copy.rev, data: parseSnapshot(copy.data) }] : []));
+  const probe = await beginTx([OFFLINE_STORES.kv, OFFLINE_STORES.syncQueue], "readonly");
+  const [held, state] = await Promise.all([loadMark(probe), load(probe, [])]);
+  if (!found.some((copy) => copy.rev > held.rev)) {
+    if (held.rev > 0 && copies.some(({ copy }) => !copy || copy.rev < held.rev)) {
+      void writeReplicas(makeEnvelope("queue", held.rev, buildSnapshot(state.queue, state.meta, held.retired)), compactSnapshot);
+    } else if (held.rev === 0 && state.queue.some((item) => item.status !== "synced")) {
+      // Queued before backup copies existed.
+      await commit((next) => {
+        next.queue = next.queue.map((item) => ({ ...item }));
+      });
+    }
+    return;
+  }
+  let restored = 0;
+  await commit((next, mark) => {
+    const plan = recoverable({ queue: next.queue, mark }, found);
+    if (!plan.meta) {
+      return;
+    }
+    restored = plan.items.length;
+    next.queue = inOrder([...next.queue, ...plan.items]);
+    const known = next.meta.keyed === undefined ? plan.meta : {};
+    next.meta = { ...next.meta, ...known, ids: { ...plan.meta.ids, ...next.meta.ids }, seq: Math.max(next.meta.seq, plan.meta.seq, next.queue.at(-1)?.seq ?? 0) };
+    for (const item of plan.items) {
+      if (item.actor_id === next.meta.owner) {
+        remapItem(item, next.meta.ids).effects.forEach((effect) => applyEffect(next.tables, effect));
+      }
+    }
+    mark.rev = plan.mark.rev;
+    mark.retired = plan.mark.retired;
+  });
+  if (restored > 0) {
+    console.warn(`restored ${restored} queued operations from a backup copy`);
+  }
+}
+
+let recovered: Promise<void> | null = null;
+
+function ready(): Promise<void> {
+  recovered ??= recover().catch((error: unknown) => {
+    recovered = null;
+    console.warn("checking backup copies failed", error);
+  });
+  return recovered;
+}
+
 export async function readState(names: readonly MirroredTable[] = MIRRORED_TABLES): Promise<LocalState> {
-  const db = await openOfflineDb();
-  return load(db.transaction([OFFLINE_STORES.kv, OFFLINE_STORES.syncQueue, ...names], "readonly"), names);
+  await ready();
+  return load(await beginTx([OFFLINE_STORES.kv, OFFLINE_STORES.syncQueue, ...names], "readonly"), names);
+}
+
+/** Unsynced operations held only by the backup copies. */
+export async function readBackupQueue(): Promise<QueueSnapshot> {
+  const plan = recoverable({ queue: [], mark: { rev: 0, retired: [] } }, await readCopies());
+  return { items: plan.items, retired: plan.mark.retired, meta: plan.meta ?? { seq: 0, ids: {} } };
 }
 
 export async function readQueue(): Promise<SyncItem[]> {
-  return localStoreAvailable() ? (await readState([])).queue : [];
+  if (offlineWritesFrozen()) {
+    return [];
+  }
+  if (!canUseIdb()) {
+    return (await readBackupQueue()).items;
+  }
+  try {
+    return (await readState([])).queue;
+  } catch (error) {
+    console.warn("reading the queue from backup copies", error);
+    return (await readBackupQueue()).items;
+  }
 }
+
+/**
+ * Keeps an operation in the backup copies when the main store refuses it.
+ * The next successful open moves it into the queue.
+ */
+export async function stashOperation(item: SyncItem): Promise<boolean> {
+  if (offlineWritesFrozen()) {
+    return false;
+  }
+  const copies = await readCopies();
+  const plan = recoverable({ queue: [], mark: { rev: 0, retired: [] } }, copies);
+  const seq = Math.max(item.seq, (plan.meta?.seq ?? 0) + 1, (plan.items.at(-1)?.seq ?? 0) + 1);
+  const items = [...plan.items.filter((held) => held.id !== item.id), withSyncKeys({ ...item, seq })];
+  const snapshot: QueueSnapshot = { items, retired: plan.mark.retired, meta: { ids: {}, ...plan.meta, seq } };
+  const stored = await writeReplicas(makeEnvelope("queue", nextRev(plan.mark.rev, lastRev), snapshot), compactSnapshot);
+  recovered = null;
+  if (stored.length > 0) {
+    notifyQueue();
+  }
+  return stored.length > 0;
+}
+
+let lastRev = 0;
 
 /**
  * Runs `change` on the stored state and writes every difference in the same
@@ -96,23 +202,24 @@ export async function mutateState<T>(change: (state: LocalState) => T): Promise<
   if (!localStoreAvailable()) {
     throw new Error("local storage unavailable");
   }
-  const db = await openOfflineDb();
-  const tx = db.transaction([OFFLINE_STORES.kv, OFFLINE_STORES.syncQueue, ...MIRRORED_TABLES], "readwrite");
-  const done = new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error("local transaction aborted"));
-  });
-  done.catch(() => undefined);
+  await ready();
+  return commit(change);
+}
+
+async function commit<T>(change: (state: LocalState, mark: QueueMark) => T): Promise<T> {
+  const tx = await beginTx(ALL, "readwrite");
 
   let result: T;
   let queueChanged = false;
+  let backup: Envelope<QueueSnapshot> | null = null;
   try {
-    const state = await load(tx, MIRRORED_TABLES);
+    const [state, mark] = await Promise.all([load(tx, MIRRORED_TABLES), loadMark(tx)]);
     const before = MIRRORED_TABLES.map((name) => new Map(state.tables[name]));
     const queueBefore = new Map(state.queue.map((item) => [item.id, item]));
     const metaBefore = JSON.stringify(state.meta);
-    result = change(state);
+    const idsBefore = JSON.stringify(state.meta.ids);
+    const revBefore = mark.rev;
+    result = change(state, mark);
 
     MIRRORED_TABLES.forEach((name, index) => {
       const store = tx.objectStore(name);
@@ -127,25 +234,53 @@ export async function mutateState<T>(change: (state: LocalState) => T): Promise<
       }
     });
     const queue = tx.objectStore(OFFLINE_STORES.syncQueue);
-    for (const item of state.queue) {
-      if (queueBefore.get(item.id) !== item) {
-        queue.put(item);
-        queueChanged = true;
-      }
+    const gone: string[] = [];
+    state.queue = state.queue.map((item) => {
+      const prior = queueBefore.get(item.id);
       queueBefore.delete(item.id);
-    }
+      if (prior === item) {
+        return item;
+      }
+      const next = withSyncKeys(item);
+      queue.put(next);
+      queueChanged = true;
+      if (next.status === "synced") gone.push(next.id);
+      return next;
+    });
     for (const id of queueBefore.keys()) {
       queue.delete(id);
       queueChanged = true;
+      gone.push(id);
     }
+    const kv = tx.objectStore(OFFLINE_STORES.kv);
     if (JSON.stringify(state.meta) !== metaBefore) {
-      tx.objectStore(OFFLINE_STORES.kv).put(state.meta, META_KEY);
+      kv.put(state.meta, META_KEY);
+    }
+    if (queueChanged || mark.rev !== revBefore || JSON.stringify(state.meta.ids) !== idsBefore) {
+      const saved: QueueMark = { rev: nextRev(mark.rev), retired: retire(mark.retired, gone) };
+      kv.put(saved, MARK_KEY);
+      backup = makeEnvelope("queue", saved.rev, buildSnapshot(state.queue, state.meta, saved.retired));
     }
   } catch (error) {
-    tx.abort();
+    try {
+      tx.abort();
+    } catch (abortError) {
+      console.warn("local transaction already ended", abortError);
+    }
     throw error;
   }
-  await done;
+  await tx.done;
+  if (backup) {
+    lastRev = backup.rev;
+    writeLocalReplica(backup, compactSnapshot);
+    const copying = writeReplicas(backup, compactSnapshot);
+    // Mid-send bookkeeping need not hold the queue back.
+    if (!backup.data.items.some((item) => item.status === "syncing")) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([copying, new Promise((resolve) => (timer = setTimeout(resolve, BACKUP_WAIT_MS)))]);
+      clearTimeout(timer);
+    }
+  }
   if (queueChanged) {
     notifyQueue();
   }

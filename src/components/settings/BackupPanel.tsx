@@ -6,17 +6,9 @@ import { Download } from "lucide-react";
 import { SettingsFeedback, SettingsField, SettingsSection } from "@/components/settings/SettingsSection";
 import { Icon } from "@/components/ui/Icon";
 import { BACKUP_TABLES, buildCsvBackup, buildJsonBackup, type BackupTable } from "@/lib/data/backup";
+import { downloadFile } from "@/lib/download";
 import { createClient } from "@/lib/supabase/client";
 import { useAppSync } from "@/providers/AppSyncProvider";
-
-function downloadFile(filename: string, content: string, type: string) {
-  const url = URL.createObjectURL(new Blob([content], { type }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 export function BackupPanel() {
   const { storeSettings, profile } = useAppSync();

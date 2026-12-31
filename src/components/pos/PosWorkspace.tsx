@@ -578,8 +578,8 @@ export function PosWorkspace({
       pending_sync: true,
     };
 
-    function queueLocalSale(message: string | null) {
-      const queued = enqueueOfflineSale({
+    async function queueLocalSale(message: string | null) {
+      const queued = await enqueueOfflineSale({
         id: idempotencyKey,
         idempotency_key: idempotencyKey,
         queued_at: new Date().toISOString(),
@@ -629,7 +629,7 @@ export function PosWorkspace({
       const options = { idempotencyKey, snapshot: identitySnapshot };
       const local = await checkoutSale(saleArgs, options);
       if (!local && !isOnline()) {
-        queueLocalSale(null);
+        await queueLocalSale(null);
         return;
       }
       const { data: sale, error } =
@@ -649,7 +649,7 @@ export function PosWorkspace({
 
       if (error || !sale) {
         if (!local && isNetworkCheckoutFailure(error)) {
-          queueLocalSale(error);
+          await queueLocalSale(error);
           return;
         }
 
@@ -691,7 +691,7 @@ export function PosWorkspace({
           ? checkoutFailure.message
           : "تعذر إتمام البيع. حاول مرة أخرى.";
       if (isNetworkCheckoutFailure(message)) {
-        queueLocalSale(message);
+        await queueLocalSale(message);
         return;
       }
       setCheckoutError("تعذر إتمام البيع. حاول مرة أخرى.");

@@ -128,7 +128,7 @@ export function AppSyncProvider({
 
   const flushSettings = useCallback(() => {
     if (isOnline()) {
-      flushPendingSettings().catch((cause) => console.warn("settings sync failed", cause));
+      flushPendingSettings({ auto: true }).catch((cause) => console.warn("settings sync failed", cause));
     }
   }, []);
 

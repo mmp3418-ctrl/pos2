@@ -1,9 +1,9 @@
 import { fixed } from "@/lib/offline/amounts";
 import { adaptColumns } from "@/lib/offline/columns";
-import { remapItem } from "@/lib/offline/mirror";
+import { remapItem } from "@/lib/offline/ids";
 import type { OperationPayloads, SyncItem } from "@/lib/offline/operations";
 import type { Outcome } from "@/lib/offline/queue";
-import { asFields, compactShiftArgs, isBrokenFunction, rpcBody, rpcRejection, saleAnswer, salePayload, saleStatus, shiftAnswer } from "@/lib/offline/rpc-contracts";
+import { asFields, compactShiftArgs, confirmsWrite, isBrokenFunction, isDuplicateAnswer, rpcBody, rpcRejection, saleAnswer, salePayload, saleStatus, shiftAnswer } from "@/lib/offline/rpc-contracts";
 import { deadline, describeRemoteError, isMissingFunction, isTransient, mayHaveApplied, observe, type RemoteResponse } from "@/lib/offline/remote";
 import type { MirrorMeta } from "@/lib/offline/store";
 import type { MirroredTable } from "@/lib/offline/tables";
@@ -17,6 +17,10 @@ const NETWORK = "تعذر الوصول إلى الخادم. ستتم إعادة 
 const UNCERTAIN = "انقطع الاتصال أثناء الإرسال وقد تكون العملية سُجّلت. راجع السجل قبل إعادة المحاولة.";
 const FAILED = "رفضت قاعدة البيانات هذه العملية.";
 const SESSION_EXPIRED = "انتهت الجلسة. سجّل الدخول مجددًا لإكمال المزامنة.";
+const UNCONFIRMED = "لم يؤكد الخادم استلام العملية. ستتم إعادة المحاولة تلقائيًا.";
+const RELOADING = "دوال المزامنة غير متاحة مؤقتًا في الخادم. ستتم إعادة المحاولة تلقائيًا.";
+
+const keyOf = (item: SyncItem) => item.idempotency_key || item.id;
 
 class Stop {
   readonly outcome: Outcome;
@@ -32,7 +36,7 @@ function failure(response: RemoteResponse, keyed = true): Stop {
       : new Stop({ status: "retry", error: NETWORK });
   }
   const code = response.error?.code ?? "";
-  if (code === "28000" || response.status === 401) {
+  if (code === "28000" || code === "PGRST301" || code === "PGRST303" || response.status === 401) {
     return new Stop({ status: "retry", error: SESSION_EXPIRED, final: true });
   }
   console.warn("sync rejected", code, response.error?.message);
@@ -56,9 +60,21 @@ const rpc = (name: string, args: Fields) => send(db().rpc(name, args).abortSigna
 
 /** Some functions report failure inside a successful response. */
 function accepted(data: unknown): unknown {
+  if (isDuplicateAnswer(data)) {
+    return data;
+  }
   const rejection = rpcRejection(data, FAILED);
   if (rejection) {
     throw new Stop({ status: "failed", error: rejection });
+  }
+  return data;
+}
+
+/** For functions that always answer with an object. An empty answer confirms nothing. */
+function confirmed(data: unknown): unknown {
+  accepted(data);
+  if (!confirmsWrite(data) && !(typeof data === "string" && data)) {
+    throw new Stop({ status: "retry", error: UNCONFIRMED });
   }
   return data;
 }
@@ -315,11 +331,21 @@ export async function hasAtomicSale(): Promise<boolean | null> {
   return !isMissingFunction(response) && !isBrokenFunction(response.error) && response.status !== 404 && response.error?.code !== "42501";
 }
 
-async function recordSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null): Promise<unknown> {
+async function recordSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null, full: boolean): Promise<unknown> {
   const base = { p_shift_id: p.shift_id, p_discount: p.discount, p_payment_method: p.payment_method, p_items: p.items, p_customer_id: p.customer_id };
   const atomic = await rpc("create_sale_atomic", { p_payload: salePayload(key, p, actorId) });
   if (!atomic.error) {
-    return accepted(atomic.data);
+    return confirmed(atomic.data);
+  }
+  if (full && isMissingFunction(atomic)) {
+    throw new Stop({ status: "retry", error: RELOADING });
+  }
+  // Recorded under this key by an earlier attempt.
+  if (atomic.error.code === "23505") {
+    const earlier = await recordedSale(key);
+    if (earlier) {
+      return { sale_id: earlier, duplicate: true };
+    }
   }
   // A raised error rolls the whole sale back, so the next function may try.
   if (!isMissingFunction(atomic) && !isBrokenFunction(atomic.error)) {
@@ -333,18 +359,25 @@ async function recordSale(key: string, p: OperationPayloads["sale_complete"], ac
   ]);
 }
 
-async function completeSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null, repeated: boolean): Promise<Fields> {
+async function completeSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null, repeated: boolean, full: boolean): Promise<Fields> {
   const earlier = repeated ? await recordedSale(key) : null;
   if (earlier) {
     return saleRow(earlier);
   }
-  const answer = saleAnswer(await recordSale(key, p, actorId));
+  const data = await recordSale(key, p, actorId, full);
+  const answer = saleAnswer(data);
   const { fields } = answer;
   const id = answer.id ?? (await recordedSale(key).catch(() => {
     console.warn("recorded sale could not be looked up");
     return null;
   }));
   if (!id) {
+    if (full) {
+      throw new Stop({ status: "retry", error: UNCONFIRMED });
+    }
+    if (isDuplicateAnswer(data)) {
+      return { ...fields, sale_id: p.id, status: saleStatus(fields.status) };
+    }
     throw new Stop({ status: "conflict", error: UNCERTAIN, uncertain: true });
   }
   if (fields.invoice_number != null && fields.total != null && fields.paid_amount != null && saleStatus(fields.status) === fields.status) {
@@ -370,7 +403,7 @@ async function refundLines(p: OperationPayloads["sale_refund"]): Promise<Fields[
 async function keyedOperation(key: string, kind: string, payload: Fields, legacy: () => Promise<Array<[string, Fields, boolean]>>): Promise<Fields> {
   const response = await rpc("sync_operation", { p_key: key, p_kind: kind, p_payload: payload });
   if (!response.error) {
-    return rpcBody(accepted(response.data));
+    return rpcBody(confirmed(response.data));
   }
   if (!isMissingFunction(response)) {
     throw failure(response);
@@ -383,8 +416,30 @@ const mapping = (local: string, remote: unknown) => (typeof remote === "string" 
 
 const OWN_FUNCTION = new Set<SyncItem["kind"]>(["shift_open", "shift_close", "sale_complete"]);
 
+const CREATES: Partial<Record<SyncItem["kind"], MirroredTable>> = {
+  product_create: "products",
+  category_create: "categories",
+  customer_create: "customers",
+  supplier_create: "suppliers",
+  expense_create: "expenses",
+};
+
 async function dispatchFull(item: SyncItem): Promise<Sent> {
-  const result = asFields(accepted(await must(db().rpc("sync_operation", { p_key: item.id, p_kind: item.kind, p_payload: item.payload }).abortSignal(deadline()))));
+  const key = keyOf(item);
+  const response = await rpc("sync_operation", { p_key: key, p_kind: item.kind, p_payload: { ...item.payload, idempotency_key: key, client_sync_id: item.client_sync_id || key } });
+  if (response.error) {
+    // The function was there moments ago; the schema cache is likely reloading.
+    if (isMissingFunction(response)) {
+      throw new Stop({ status: "retry", error: RELOADING });
+    }
+    const table = CREATES[item.kind];
+    const id = (item.payload as Fields).id;
+    if (response.error.code === "23505" && table && typeof id === "string" && (await exists(table, id))) {
+      return synced({ id, duplicate: true });
+    }
+    throw failure(response);
+  }
+  const result = asFields(rpcBody(confirmed(response.data)));
   return synced(result, mapping(item.id, result.refund_id ?? result.payment_id ?? result.purchase_id ?? result.id));
 }
 
@@ -430,7 +485,7 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       return synced();
     case "stock_adjust": {
       const p = item.payload;
-      const result = await keyedOperation(item.id, item.kind, p, async () => [
+      const result = await keyedOperation(keyOf(item), item.kind, p, async () => [
         ["adjust_stock", { p_product_id: p.product_id, p_qty_delta: p.qty, p_movement_type: p.type, p_notes: p.notes }, false],
         ["adjust_stock", { p_product_id: p.product_id, p_qty_change: p.qty, p_type: p.type === "sale_return" ? "return" : p.type, p_note: p.notes }, false],
       ]);
@@ -441,6 +496,12 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       const response = await rpc("upsert_shift_sync", { p_client_sync_id: p.id, p_shift_id: p.id, p_status: "open", p_opening_cash: p.opening_cash, p_occurred_at: p.opened_at });
       if (response.error && !isMissingFunction(response)) {
         throw failure(response);
+      }
+      if (full) {
+        if (response.error) {
+          throw new Stop({ status: "retry", error: RELOADING });
+        }
+        confirmed(response.data);
       }
       const id = response.error ? await openShiftLegacy(p) : (shiftAnswer(accepted(response.data)) ?? p.id);
       return synced({ shift_id: id }, mapping(p.id, id));
@@ -455,18 +516,21 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
         if (!isMissingFunction(response)) {
           throw failure(response);
         }
+        if (full) {
+          throw new Stop({ status: "retry", error: RELOADING });
+        }
         await closeShiftLegacy(p, item.effects[0]?.set ?? {});
         return synced({});
       }
-      return synced(rpcBody(accepted(response.data)));
+      return synced(rpcBody(full ? confirmed(response.data) : accepted(response.data)));
     }
     case "sale_complete": {
-      const result = await completeSale(item.id, item.payload, item.actor_id, item.attempts > 1);
+      const result = await completeSale(keyOf(item), item.payload, item.actor_id, item.attempts > 1, full);
       return synced(result, mapping(item.payload.id, result.sale_id));
     }
     case "sale_refund": {
       const p = item.payload;
-      const result = await keyedOperation(item.id, item.kind, p, async () => {
+      const result = await keyedOperation(keyOf(item), item.kind, p, async () => {
         const items = await refundLines(p);
         return [
           ["refund_sale", { p_sale_id: p.sale_id, p_items: items, p_notes: p.notes }, false],
@@ -483,7 +547,7 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       return synced();
     case "customer_payment": {
       const p = item.payload;
-      const result = await keyedOperation(item.id, item.kind, p, async () => [
+      const result = await keyedOperation(keyOf(item), item.kind, p, async () => [
         ["record_customer_payment", { p_customer_id: p.customer_id, p_amount: p.amount, p_payment_method: p.payment_method, p_note: p.note }, false],
       ]);
       return synced(result, mapping(item.id, result.payment_id));

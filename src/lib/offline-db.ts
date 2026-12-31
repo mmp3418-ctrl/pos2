@@ -1,8 +1,9 @@
 import { instanceScoped } from "@/lib/instance";
+import { clearReplicas } from "@/lib/offline/durable/replicas";
 import { MIRRORED_TABLES } from "@/lib/offline/tables";
 
 const DB_NAME = instanceScoped("manzuma-offline");
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 // Some browsers never answer an open request; callers must not wait forever.
 const OPEN_TIMEOUT_MS = 8000;
 export const LOCAL_SETTINGS_ID = "default";
@@ -33,24 +34,85 @@ export type OfflineSaleQueueRecord = {
 };
 
 export function canUseIdb(): boolean {
-  return typeof window !== "undefined" && typeof window.indexedDB !== "undefined";
+  try {
+    return typeof window !== "undefined" && typeof window.indexedDB !== "undefined" && window.indexedDB !== null;
+  } catch (error) {
+    // Some privacy settings throw on access.
+    console.warn("IndexedDB is blocked", error);
+    return false;
+  }
 }
 
-function ensureStore(
-  db: IDBDatabase,
-  name: string,
-  options?: IDBObjectStoreParameters,
-): void {
-  if (!db.objectStoreNames.contains(name)) {
-    db.createObjectStore(name, options);
+/** Object stores carry the instance key, like every other storage name. */
+export const physicalStore = (name: string): string => instanceScoped(name);
+
+const ALL_STORES: string[] = [...new Set<string>([...Object.values(OFFLINE_STORES), ...MIRRORED_TABLES])];
+const storeOptions = (name: string): IDBObjectStoreParameters | undefined => (name === OFFLINE_STORES.kv ? undefined : { keyPath: "id" });
+
+/** Moves a store of an earlier version to its scoped name inside the upgrade transaction. */
+function ensureStore(db: IDBDatabase, tx: IDBTransaction | null, name: string): void {
+  const target = physicalStore(name);
+  const legacy = db.objectStoreNames.contains(name) && tx !== null;
+  if (legacy && !db.objectStoreNames.contains(target)) {
+    const store = tx.objectStore(name);
+    try {
+      store.name = target;
+      if (db.objectStoreNames.contains(target)) {
+        return;
+      }
+    } catch (error) {
+      console.warn("copying instead of renaming a local store", error);
+    }
   }
+  const store = db.objectStoreNames.contains(target) ? tx?.objectStore(target) : db.createObjectStore(target, storeOptions(name));
+  if (legacy && store) {
+    const cursor = tx.objectStore(name).openCursor();
+    cursor.onsuccess = () => {
+      const at = cursor.result;
+      if (!at) {
+        db.deleteObjectStore(name);
+        return;
+      }
+      if (name === OFFLINE_STORES.kv) store.put(at.value, at.primaryKey);
+      else store.put(at.value);
+      at.continue();
+    };
+  }
+}
+
+/** A transaction addressed by the logical names in OFFLINE_STORES. */
+export type LocalTx = {
+  raw: IDBTransaction;
+  objectStore: (name: string) => IDBObjectStore;
+  abort: () => void;
+  done: Promise<void>;
+};
+
+export function localTx(db: IDBDatabase, names: string | readonly string[], mode: IDBTransactionMode): LocalTx {
+  const list = (typeof names === "string" ? [names] : names).map(physicalStore);
+  let raw: IDBTransaction;
+  try {
+    raw = mode === "readwrite" ? db.transaction(list, mode, { durability: "strict" }) : db.transaction(list, mode);
+  } catch (error) {
+    if ((error as { name?: string } | null)?.name === "InvalidStateError") {
+      connection = null;
+    }
+    throw error;
+  }
+  const done = new Promise<void>((resolve, reject) => {
+    raw.oncomplete = () => resolve();
+    raw.onerror = () => reject(raw.error);
+    raw.onabort = () => reject(raw.error ?? new Error("local transaction aborted"));
+  });
+  done.catch(() => undefined);
+  return { raw, done, objectStore: (name) => raw.objectStore(physicalStore(name)), abort: () => raw.abort() };
 }
 
 let connection: Promise<IDBDatabase> | null = null;
 
-function connect(): Promise<IDBDatabase> {
+function connect(version: number | null = DB_VERSION): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+    const request = version === null ? window.indexedDB.open(DB_NAME) : window.indexedDB.open(DB_NAME, version);
     let abandoned = false;
     const timer = setTimeout(() => {
       abandoned = true;
@@ -58,19 +120,12 @@ function connect(): Promise<IDBDatabase> {
     }, OPEN_TIMEOUT_MS);
     request.onupgradeneeded = (event) => {
       const db = request.result;
-      ensureStore(db, OFFLINE_STORES.kv);
-      ensureStore(db, OFFLINE_STORES.storeSettings, { keyPath: "id" });
-      ensureStore(db, OFFLINE_STORES.profiles, { keyPath: "id" });
-      ensureStore(db, OFFLINE_STORES.heldCarts, { keyPath: "id" });
-      ensureStore(db, OFFLINE_STORES.offlineSalesQueue, { keyPath: "id" });
-      ensureStore(db, OFFLINE_STORES.posUsers, { keyPath: "id" });
-      ensureStore(db, OFFLINE_STORES.syncQueue, { keyPath: "id" });
-      for (const table of MIRRORED_TABLES) {
-        ensureStore(db, table, { keyPath: "id" });
-      }
       // Earlier versions kept a reduced catalog here; the next pull refills it.
-      if (event.oldVersion > 0 && event.oldVersion < 3) {
+      if (event.oldVersion > 0 && event.oldVersion < 3 && db.objectStoreNames.contains(OFFLINE_STORES.products)) {
         request.transaction?.objectStore(OFFLINE_STORES.products).clear();
+      }
+      for (const name of ALL_STORES) {
+        ensureStore(db, request.transaction, name);
       }
     };
     request.onsuccess = () => {
@@ -92,6 +147,11 @@ function connect(): Promise<IDBDatabase> {
     };
     request.onerror = () => {
       clearTimeout(timer);
+      // A newer release already upgraded this database; its queue stays readable.
+      if (version !== null && request.error?.name === "VersionError") {
+        connect(null).then(resolve, reject);
+        return;
+      }
       reject(request.error ?? new Error("تعذر فتح التخزين المحلي."));
     };
   });
@@ -105,32 +165,43 @@ export function openOfflineDb(): Promise<IDBDatabase> {
   return connection;
 }
 
-async function withStore<T>(
-  storeName: string,
-  mode: IDBTransactionMode,
-  run: (store: IDBObjectStore) => IDBRequest<T> | void,
-): Promise<T | null> {
-  if (!canUseIdb()) {
-    return null;
-  }
-
+/** Opens a transaction, reconnecting once when the browser dropped the connection. */
+export async function beginTx(names: string | readonly string[], mode: IDBTransactionMode): Promise<LocalTx> {
+  const db = await openOfflineDb();
   try {
-    const db = await openOfflineDb();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, mode);
-      const store = tx.objectStore(storeName);
-      const request = run(store);
-      if (!request) {
-        tx.oncomplete = () => resolve(null);
-        tx.onerror = () => reject(tx.error);
-        return;
-      }
-      request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
-      request.onerror = () => reject(request.error);
-      tx.onabort = () => reject(tx.error ?? new Error("local transaction aborted"));
-    });
-  } catch {
-    return null;
+    return localTx(db, names, mode);
+  } catch (error) {
+    if (connection !== null) {
+      throw error;
+    }
+    return localTx(await openOfflineDb(), names, mode);
+  }
+}
+
+function result<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function read<T>(storeName: string, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const tx = await beginTx(storeName, "readonly");
+  return Promise.race([result(run(tx.objectStore(storeName))), tx.done.then(() => null as T)]);
+}
+
+async function write(storeName: string, run: (store: IDBObjectStore) => void): Promise<boolean> {
+  if (!canUseIdb() || writesFrozen) {
+    return false;
+  }
+  try {
+    const tx = await beginTx(storeName, "readwrite");
+    run(tx.objectStore(storeName));
+    await tx.done;
+    return true;
+  } catch (error) {
+    console.warn("local write failed", storeName, error);
+    return false;
   }
 }
 
@@ -139,37 +210,20 @@ export async function kvGetStrict<T>(key: string): Promise<T | null> {
   if (!canUseIdb()) {
     return null;
   }
-  const db = await openOfflineDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(OFFLINE_STORES.kv, "readonly");
-    const request = tx.objectStore(OFFLINE_STORES.kv).get(key);
-    request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
-    request.onerror = () => reject(request.error);
-    tx.onabort = () => reject(tx.error ?? new Error("local transaction aborted"));
-  });
+  return ((await read(OFFLINE_STORES.kv, (store) => store.get(key))) as T | undefined) ?? null;
 }
 
 export async function kvGet<T>(key: string): Promise<T | null> {
-  return withStore<T>(OFFLINE_STORES.kv, "readonly", (store) => store.get(key));
+  try {
+    return await kvGetStrict<T>(key);
+  } catch (error) {
+    console.warn("local read failed", error);
+    return null;
+  }
 }
 
 export async function kvSet(key: string, value: unknown): Promise<boolean> {
-  if (!canUseIdb() || writesFrozen) {
-    return false;
-  }
-
-  try {
-    const db = await openOfflineDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(OFFLINE_STORES.kv, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.objectStore(OFFLINE_STORES.kv).put(value, key);
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  return write(OFFLINE_STORES.kv, (store) => store.put(value, key));
 }
 
 let writesFrozen = false;
@@ -185,34 +239,29 @@ export async function clearCachedShells(): Promise<void> {
   }
 
   try {
-    const db = await openOfflineDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(
-        [OFFLINE_STORES.kv, OFFLINE_STORES.storeSettings, OFFLINE_STORES.posUsers, OFFLINE_STORES.syncQueue, ...MIRRORED_TABLES],
-        "readwrite",
-      );
-      const kv = tx.objectStore(OFFLINE_STORES.kv);
-      kv.delete("shell");
-      kv.delete("auth.unlock");
-      kv.delete("store_settings.current");
-      kv.delete(IDBKeyRange.bound("module.", "module.\uffff"));
-      tx.objectStore(OFFLINE_STORES.storeSettings).clear();
-      tx.objectStore(OFFLINE_STORES.posUsers).clear();
-      // Unsynced operations keep their working copy; the next account resets it.
-      const queue = tx.objectStore(OFFLINE_STORES.syncQueue).getAll();
-      queue.onsuccess = () => {
-        if ((queue.result as Array<{ status?: string }>).some((item) => item.status !== "synced")) {
-          return;
-        }
-        for (const table of MIRRORED_TABLES) {
-          tx.objectStore(table).clear();
-        }
-        kv.delete(IDBKeyRange.bound("mirror.", "mirror.\uffff"));
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
+    const tx = await beginTx(
+      [OFFLINE_STORES.kv, OFFLINE_STORES.storeSettings, OFFLINE_STORES.posUsers, OFFLINE_STORES.syncQueue, ...MIRRORED_TABLES],
+      "readwrite",
+    );
+    const kv = tx.objectStore(OFFLINE_STORES.kv);
+    kv.delete("shell");
+    kv.delete("auth.unlock");
+    kv.delete("store_settings.current");
+    kv.delete(IDBKeyRange.bound("module.", "module.\uffff"));
+    tx.objectStore(OFFLINE_STORES.storeSettings).clear();
+    tx.objectStore(OFFLINE_STORES.posUsers).clear();
+    // Unsynced operations keep their working copy; the next account resets it.
+    const queue = tx.objectStore(OFFLINE_STORES.syncQueue).getAll();
+    queue.onsuccess = () => {
+      if ((queue.result as Array<{ status?: string }>).some((item) => item.status !== "synced")) {
+        return;
+      }
+      for (const table of MIRRORED_TABLES) {
+        tx.objectStore(table).clear();
+      }
+      kv.delete(IDBKeyRange.bound("mirror.", "mirror.\uffff"));
+    };
+    await tx.done;
   } catch (error) {
     console.warn("clearing cached shell failed", error);
   }
@@ -220,11 +269,12 @@ export async function clearCachedShells(): Promise<void> {
 
 /** Clears every store and blocks later writes until the page reloads. */
 export async function clearOfflineDb(): Promise<boolean> {
+  writesFrozen = true;
+  await clearReplicas();
   if (!canUseIdb()) {
     return true;
   }
 
-  writesFrozen = true;
   try {
     const db = await openOfflineDb();
     const names = Array.from(db.objectStoreNames);
@@ -244,46 +294,23 @@ export async function clearOfflineDb(): Promise<boolean> {
   }
 }
 
-async function replaceAll(
-  storeName: string,
-  rows: Array<Record<string, unknown>>,
-): Promise<boolean> {
-  if (!canUseIdb() || writesFrozen) {
-    return false;
-  }
-
-  try {
-    const db = await openOfflineDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(storeName, "readwrite");
-      const store = tx.objectStore(storeName);
-      store.clear();
-      for (const row of rows) {
-        store.put(row);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    return true;
-  } catch {
-    return false;
-  }
+async function replaceAll(storeName: string, rows: Array<Record<string, unknown>>): Promise<boolean> {
+  return write(storeName, (store) => {
+    store.clear();
+    for (const row of rows) {
+      store.put(row);
+    }
+  });
 }
 
 async function getAll<T>(storeName: string): Promise<T[]> {
   if (!canUseIdb()) {
     return [];
   }
-
   try {
-    const db = await openOfflineDb();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, "readonly");
-      const request = tx.objectStore(storeName).getAll();
-      request.onsuccess = () => resolve((request.result as T[]) ?? []);
-      request.onerror = () => reject(request.error);
-    });
-  } catch {
+    return ((await read(storeName, (store) => store.getAll())) as T[] | null) ?? [];
+  } catch (error) {
+    console.warn("local read failed", storeName, error);
     return [];
   }
 }
@@ -326,23 +353,11 @@ export async function readOfflineStoreSettings<T>(): Promise<T | null> {
 export async function persistOfflineProfile(
   profile: Record<string, unknown> & { id: string },
 ): Promise<boolean> {
-  if (!canUseIdb() || writesFrozen || !profile.id) {
+  if (!profile.id || !(await write(OFFLINE_STORES.profiles, (store) => store.put(profile)))) {
     return false;
   }
-
-  try {
-    const db = await openOfflineDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(OFFLINE_STORES.profiles, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.objectStore(OFFLINE_STORES.profiles).put(profile);
-    });
-    await kvSet("profiles.current", profile);
-    return true;
-  } catch {
-    return false;
-  }
+  await kvSet("profiles.current", profile);
+  return true;
 }
 
 export async function readOfflineProfile<T extends { id?: string }>(): Promise<T | null> {

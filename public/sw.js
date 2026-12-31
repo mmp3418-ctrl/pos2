@@ -379,6 +379,205 @@ on("activate", (event) => {
   );
 });
 
+// -----------------------------------------------------------------------------
+// Background sync. Names match src/lib/offline-db.ts and src/lib/offline/store.ts.
+// -----------------------------------------------------------------------------
+const SYNC_TAG = `${CACHE_PREFIX}flush`;
+const PERIODIC_TAG = `${CACHE_PREFIX}flush-periodic`;
+const DB_NAME = `${CACHE_PREFIX}offline`;
+const FLUSH_LOCK = `${CACHE_PREFIX}sync-flush`;
+const KV_STORE = `${INSTANCE_KEY}:kv`;
+const QUEUE_STORE = `${INSTANCE_KEY}:sync_queue`;
+const SEND_TIMEOUT_MS = 15000;
+const PAGE_ACK_MS = 3000;
+const PAGE_FLUSH_MS = 60000;
+
+/** Asks an open page to send the queue. Null when no page took the job. */
+function askPage(page) {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    let timer = setTimeout(() => finish(null), PAGE_ACK_MS);
+    function finish(value) {
+      clearTimeout(timer);
+      channel.port1.close();
+      resolve(value);
+    }
+    channel.port1.onmessage = (event) => {
+      if (event.data && event.data.accepted) {
+        clearTimeout(timer);
+        timer = setTimeout(() => finish(false), PAGE_FLUSH_MS);
+      } else {
+        finish(Boolean(event.data && event.data.done));
+      }
+    };
+    page.postMessage({ type: "FLUSH_QUEUE" }, [channel.port2]);
+  });
+}
+
+/** Opens the existing database. Never creates or upgrades it. */
+function openQueueDb() {
+  return new Promise((resolve) => {
+    const request = indexedDB.open(DB_NAME);
+    request.onupgradeneeded = () => request.transaction.abort();
+    request.onerror = () => resolve(null);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      if (db.objectStoreNames.contains(KV_STORE) && db.objectStoreNames.contains(QUEUE_STORE)) {
+        resolve(db);
+      } else {
+        db.close();
+        resolve(null);
+      }
+    };
+  });
+}
+
+const idbResult = (request) =>
+  new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+
+function remapIds(value, ids) {
+  if (typeof value === "string") return Object.prototype.hasOwnProperty.call(ids, value) ? ids[value] : value;
+  if (Array.isArray(value)) return value.map((entry) => remapIds(entry, ids));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, remapIds(v, ids)]));
+  return value;
+}
+
+/** The request for one operation, as src/lib/offline/sender.ts builds it for databases with full sync support. */
+function syncRequest(item, ids) {
+  const key = item.idempotency_key || item.id;
+  const p = remapIds(item.payload, ids);
+  if (item.kind === "shift_open") {
+    return ["upsert_shift_sync", { p_client_sync_id: p.id, p_shift_id: p.id, p_status: "open", p_opening_cash: p.opening_cash, p_occurred_at: p.opened_at }];
+  }
+  if (item.kind === "shift_close") {
+    return ["upsert_shift_sync", {
+      p_client_sync_id: p.client_sync_id, p_shift_id: p.id, p_status: "closed", p_opening_cash: p.opening_cash,
+      p_closing_cash: p.closing_cash, p_notes: p.notes, p_occurred_at: p.closed_at,
+    }];
+  }
+  if (item.kind === "sale_complete") {
+    // Totals are left to the database, which computes them from the lines.
+    return ["create_sale_atomic", { p_payload: {
+      id: p.id, idempotency_key: key, client_sync_id: key, shift_id: p.shift_id, customer_id: p.customer_id,
+      cashier_id: item.actor_id, created_by: item.actor_id, items: p.items, discount: p.discount,
+      paid_amount: p.paid_amount, payment_method: p.payment_method, store_snapshot: p.store_snapshot, created_at: p.created_at,
+    } }];
+  }
+  return ["sync_operation", { p_key: key, p_kind: item.kind, p_payload: { ...p, idempotency_key: key, client_sync_id: item.client_sync_id || key } }];
+}
+
+function saveItem(db, item, learned) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([KV_STORE, QUEUE_STORE], "readwrite");
+    const kv = tx.objectStore(KV_STORE);
+    tx.objectStore(QUEUE_STORE).put(item);
+    const mark = kv.get("durable.queue");
+    mark.onsuccess = () => {
+      const held = mark.result || { rev: 0, retired: [] };
+      const retired = item.status === "synced" ? [...(held.retired || []), item.id].slice(-1000) : held.retired || [];
+      kv.put({ rev: Math.max(Date.now(), (held.rev || 0) + 1), retired }, "durable.queue");
+    };
+    if (learned) {
+      const meta = kv.get("mirror.meta");
+      meta.onsuccess = () => {
+        if (meta.result) kv.put({ ...meta.result, ids: { ...meta.result.ids, ...learned } }, "mirror.meta");
+      };
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/**
+ * Sends queued operations while no page is open. Stops at the first one that
+ * is not plainly confirmed and leaves it pending for the app to handle.
+ */
+async function sendFromWorker() {
+  const db = await openQueueDb();
+  if (!db) return true;
+  try {
+    const read = db.transaction([KV_STORE, QUEUE_STORE], "readonly");
+    const kv = read.objectStore(KV_STORE);
+    const [config, session, meta, queue] = await Promise.all([
+      idbResult(kv.get("durable.background")),
+      idbResult(kv.get("auth.session")),
+      idbResult(kv.get("mirror.meta")),
+      idbResult(read.objectStore(QUEUE_STORE).getAll()),
+    ]);
+    if (!config || !session || !session.token || !session.user || !meta || meta.full !== true) return true;
+    const ids = { ...meta.ids };
+    const waiting = queue.filter((item) => item.status !== "synced").sort((a, b) => a.seq - b.seq);
+    for (const item of waiting) {
+      const allowed = item.actor_id === session.user.id || session.user.role === "admin";
+      if (!allowed || (item.status !== "pending" && item.status !== "syncing")) return true;
+      const [name, args] = syncRequest(item, ids);
+      const sent = { ...item, attempts: (item.attempts || 0) + 1 };
+      let body = null;
+      try {
+        const response = await fetch(`${config.url}/rest/v1/rpc/${name}`, {
+          method: "POST",
+          headers: { apikey: config.key, Authorization: `Bearer ${config.key}`, "Content-Type": "application/json", [config.header]: session.token },
+          body: JSON.stringify(args),
+          signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+        });
+        if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+          await saveItem(db, { ...sent, status: "pending" });
+          return true;
+        }
+        body = response.ok ? await response.json() : null;
+      } catch (error) {
+        console.warn("background send failed", error);
+      }
+      const confirmed = body && typeof body === "object" && !Array.isArray(body) && body.ok !== false && !body.error &&
+        (item.kind !== "sale_complete" || body.sale_id) && (item.kind !== "shift_open" || body.shift_id);
+      if (!confirmed) {
+        const retries = (item.retry_count || 0) + 1;
+        const wait = Math.min(300000, 5000 * 2 ** Math.min(retries - 1, 16));
+        await saveItem(db, { ...sent, status: "pending", retry_count: retries, next_retry_at: new Date(Date.now() + wait).toISOString() });
+        return false;
+      }
+      const local = item.kind === "sale_complete" || item.kind === "shift_open" ? item.payload.id : item.id;
+      const remote = item.kind === "sale_complete" ? body.sale_id : item.kind === "shift_open" ? body.shift_id
+        : item.kind === "shift_close" ? null : body.refund_id || body.payment_id || body.purchase_id || body.id;
+      const learned = typeof remote === "string" && remote && remote !== local ? { [local]: remote } : null;
+      Object.assign(ids, learned);
+      await saveItem(db, { ...sent, status: "synced", error: null, uncertain: false, next_retry_at: null, synced_at: new Date().toISOString(), result: body }, learned);
+    }
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+async function backgroundSync() {
+  const pages = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const page of pages) {
+    const done = await askPage(page);
+    if (done !== null) {
+      if (!done) throw new Error("operations still pending");
+      return;
+    }
+  }
+  // Without a lock shared with the pages, leave sending to them.
+  if (!self.navigator.locks) return;
+  if (!(await self.navigator.locks.request(FLUSH_LOCK, sendFromWorker))) {
+    throw new Error("operations still pending");
+  }
+}
+
+on("sync", (event) => {
+  if (event.tag === SYNC_TAG) event.waitUntil(backgroundSync());
+});
+
+on("periodicsync", (event) => {
+  if (event.tag === PERIODIC_TAG) event.waitUntil(backgroundSync().catch((error) => console.warn("periodic sync postponed", error)));
+});
+
 on("message", (event) => {
   const { type, urls } = event.data || {};
   if (type === "CACHE_SHELLS") {

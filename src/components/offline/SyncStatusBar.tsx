@@ -4,6 +4,7 @@ import { useCallback, useState } from "react";
 import { createPortal } from "react-dom";
 import { CloudAlert, CloudCheck, CloudUpload, RefreshCw, WifiOff } from "lucide-react";
 
+import { StoragePersistence } from "@/components/offline/StoragePersistence";
 import { Dialog } from "@/components/ui/Dialog";
 import { Icon } from "@/components/ui/Icon";
 import { formatDateTime } from "@/lib/format";
@@ -56,6 +57,11 @@ function QueueRow({ item, dependents }: { item: SyncItem; dependents: number }) 
         {formatDateTime(item.created_at, { locale: storeSettings.locale, timeZone: storeSettings.timezone })}
         {item.attempts > 0 ? ` · المحاولات: ${item.attempts}` : ""}
       </p>
+      {item.status === "pending" && item.retry_count && item.next_retry_at ? (
+        <p className="text-sm tabular-nums text-zinc-600">
+          إعادة المحاولة رقم {item.retry_count} بعد {formatDateTime(item.next_retry_at, { locale: storeSettings.locale, timeZone: storeSettings.timezone })}
+        </p>
+      ) : null}
       {item.error ? <p className="text-sm text-zinc-900">{item.error}</p> : null}
       {error ? <p role="alert" className="text-sm font-medium text-danger">{error}</p> : null}
       {failed && !confirming ? (
@@ -140,6 +146,7 @@ export function SyncStatusBar({ compact = false }: { compact?: boolean }) {
                     {syncing ? "جارٍ المزامنة..." : "مزامنة الآن"}
                   </button>
                 </div>
+                <StoragePersistence />
                 {message ? <p role="status" className="text-zinc-900">{message}</p> : null}
                 {legacySales > 0 ? (
                   <p className="tabular-nums text-zinc-900">فواتير محفوظة من إصدار سابق: {legacySales}</p>

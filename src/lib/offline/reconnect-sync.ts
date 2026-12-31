@@ -1,16 +1,21 @@
+import { readPosSession } from "@/lib/auth/pos-session";
 import { readShellCache, writeModuleCache, writeShellCache } from "@/lib/cache/session-cache";
+import { persistInvoiceSnapshot } from "@/lib/data/invoice-snapshot";
+import { afterSuccessfulMutation } from "@/lib/data/mutate";
 import { loadLiveShellState } from "@/lib/data/session";
-import { completeSaleInstant } from "@/lib/data/pos";
 import { flushPendingSettings } from "@/lib/dual-write-settings";
-import { isNetworkCheckoutFailure } from "@/lib/pos/checkout-network";
+import { instanceScoped } from "@/lib/instance";
+import { isBackingOff, nextRetry } from "@/lib/offline/durable/backoff";
+import type { SyncItem } from "@/lib/offline/operations";
 import {
+  hydrateOfflineSales,
   pendingOfflineSales,
   removeOfflineSale,
   updateOfflineSale,
   type QueuedOfflineSale,
 } from "@/lib/pos/offline-queue";
-import { pingSupabaseReachability } from "@/lib/offline/connectivity";
-import { flushQueue } from "@/lib/offline/engine";
+import { isBrowserOffline, pingSupabaseReachability } from "@/lib/offline/connectivity";
+import { flushQueue, sendStandalone } from "@/lib/offline/engine";
 import { pullAllTables } from "@/lib/offline/mirror";
 import { countQueue, isUnsynced } from "@/lib/offline/queue";
 import { readQueue } from "@/lib/offline/store";
@@ -48,95 +53,139 @@ function wait(ms: number): Promise<void> {
   });
 }
 
-// Sales queued by versions before the shared sync queue.
-async function replaySale(sale: QueuedOfflineSale): Promise<"ok" | "retry" | "fail"> {
+function asOperation(sale: QueuedOfflineSale, actorId: string): SyncItem {
+  const key = sale.idempotency_key || sale.id;
+  return {
+    kind: "sale_complete",
+    payload: {
+      id: key,
+      shift_id: sale.shift_id,
+      customer_id: null,
+      discount: sale.discount,
+      paid_amount: sale.paid_amount,
+      payment_method: sale.payment_method,
+      items: sale.items,
+      store_snapshot: { ...sale.snapshot },
+      created_at: sale.queued_at,
+    },
+    id: sale.id,
+    idempotency_key: key,
+    client_sync_id: sale.client_sync_id || key,
+    seq: 0,
+    label: "",
+    actor_id: actorId,
+    status: "syncing",
+    // These sales may have reached the database before they were queued.
+    attempts: 2,
+    error: null,
+    created_at: sale.queued_at,
+    creates: [],
+    refs: [],
+    effects: [],
+  };
+}
+
+// Sales queued while no local copy of the store was available.
+async function replaySale(sale: QueuedOfflineSale, actorId: string): Promise<"ok" | "retry" | "fail"> {
   updateOfflineSale(sale.id, { status: "syncing", error: null });
+  const retry = (error: string) => {
+    updateOfflineSale(sale.id, { status: "pending", error, ...nextRetry(sale, new Date().toISOString(), Math.random()) });
+    return "retry" as const;
+  };
 
   try {
-    const { data, error } = await completeSaleInstant(
-      createClient(),
-      {
-        p_shift_id: sale.shift_id,
-        p_discount: sale.discount,
-        p_payment_method: sale.payment_method,
-        p_items: sale.items,
-        p_customer_id: null,
-      },
-      {
-        p_customer_id: null,
-        p_shift_id: sale.shift_id,
-        p_discount: sale.discount,
-        p_paid_amount: sale.paid_amount,
-        p_payment_method: sale.payment_method,
-        p_items: sale.items,
-      },
-      { idempotencyKey: sale.idempotency_key || sale.id, snapshot: sale.snapshot },
-    );
-
-    if (error || !data) {
-      if (isNetworkCheckoutFailure(error)) {
-        updateOfflineSale(sale.id, { status: "pending", error: error ?? null });
-        return "retry";
-      }
-      updateOfflineSale(sale.id, {
-        status: "failed",
-        error: error ?? "تعذر مزامنة الفاتورة.",
-      });
+    const outcome = await sendStandalone(asOperation(sale, actorId));
+    if (outcome.status === "retry" && !outcome.uncertain) {
+      return retry(outcome.error);
+    }
+    if (outcome.status !== "synced") {
+      updateOfflineSale(sale.id, { status: "failed", error: outcome.error || "تعذر مزامنة الفاتورة.", next_retry_at: null });
       return "fail";
     }
 
     removeOfflineSale(sale.id);
+    await afterSuccessfulMutation("complete_sale");
+    const saleId = outcome.result?.sale_id;
+    if (typeof saleId === "string") {
+      const db = createClient();
+      await persistInvoiceSnapshot(db, { saleId, invoiceNumber: String(outcome.result?.invoice_number ?? ""), snapshot: sale.snapshot })
+        .then(() => db.rpc("freeze_invoice_identity", { p_sale_id: saleId }))
+        .catch((error: unknown) => console.warn("invoice snapshot not stored", error));
+    }
     return "ok";
   } catch (syncError: unknown) {
-    const message =
-      syncError instanceof Error ? syncError.message : "تعذر مزامنة الفاتورة.";
-    if (isNetworkCheckoutFailure(message)) {
-      updateOfflineSale(sale.id, { status: "pending", error: message });
-      return "retry";
-    }
-    updateOfflineSale(sale.id, { status: "failed", error: message });
-    return "fail";
+    console.warn("replaying a saved sale failed", syncError);
+    return retry("تعذر الوصول إلى الخادم. ستتم إعادة المحاولة تلقائيًا.");
   }
 }
 
 let drainingLegacy: Promise<void> | null = null;
 
-async function drainLegacySales(): Promise<void> {
-  const seen = new Set<string>();
+async function drainLegacySales(force: boolean): Promise<void> {
+  const actorId = readPosSession()?.user.id;
+  if (!actorId || isBrowserOffline()) {
+    return;
+  }
+  const confirmed = new Set<string>();
 
-  for (const sale of pendingOfflineSales()) {
+  for (const sale of pendingOfflineSales(await hydrateOfflineSales())) {
     const key = sale.idempotency_key || sale.id;
-    if (seen.has(key)) {
+    if (confirmed.has(key)) {
       removeOfflineSale(sale.id);
       continue;
     }
-    seen.add(key);
+    if (!force && isBackingOff(sale)) {
+      break;
+    }
 
     let attempt = 0;
     let result: "ok" | "retry" | "fail" = "retry";
     while (attempt < 3 && result === "retry") {
-      result = await replaySale(sale);
+      result = await replaySale(sale, actorId);
       if (result === "retry") {
         attempt += 1;
+        if (isBrowserOffline()) {
+          break;
+        }
         if (attempt < 3) {
           await wait(400 * 2 ** (attempt - 1));
         }
       }
     }
 
+    if (result === "ok") {
+      confirmed.add(key);
+    }
     if (result === "retry") {
       break;
     }
   }
 }
 
-/** Sends everything queued, oldest first. */
-export async function flushPendingOperations(): Promise<void> {
-  drainingLegacy ??= drainLegacySales().finally(() => {
-    drainingLegacy = null;
-  });
+const LEGACY_LOCK = instanceScoped("manzuma-legacy-flush");
+
+/** Sends everything queued, oldest first. `force` skips the backoff. */
+export async function flushPendingOperations(options?: { force?: boolean }): Promise<void> {
+  const force = options?.force === true;
+  drainingLegacy ??= (navigator.locks ? navigator.locks.request(LEGACY_LOCK, () => drainLegacySales(force)) : drainLegacySales(force))
+    .then(() => undefined)
+    .catch((error: unknown) => console.warn("sending saved sales failed", error))
+    .finally(() => {
+      drainingLegacy = null;
+    });
   await drainingLegacy;
-  await flushQueue();
+  await flushQueue({ force });
+}
+
+/** Sends queued operations and settings. True when nothing is left waiting for another attempt. */
+export async function flushEverything(options?: { force?: boolean }): Promise<boolean> {
+  await Promise.all([
+    flushPendingSettings({ auto: !options?.force }).catch((error: unknown) => console.warn("settings sync failed", error)),
+    flushPendingOperations(options),
+  ]);
+  const user = readPosSession()?.user;
+  const waiting = (await readQueue()).filter((item) => (item.status === "pending" || item.status === "syncing") && (user?.role === "admin" || item.actor_id === user?.id));
+  return waiting.length === 0 && !pendingOfflineSales().some((sale) => sale.status !== "failed");
 }
 
 async function refreshOfflineCatalogs(userId: string): Promise<void> {
@@ -176,7 +225,7 @@ export async function runReconnectSync(input: {
       return lastStatus;
     }
     await flushPendingSettings();
-    await flushPendingOperations();
+    await flushPendingOperations({ force: true });
     await refreshOfflineCatalogs(input.userId);
     emitSyncEvent("all");
     const { pending } = countQueue(await readQueue());

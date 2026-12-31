@@ -25,6 +25,7 @@ import {
 } from "@/components/settings/SettingsSection";
 import { SyncStatusBar } from "@/components/offline/SyncStatusBar";
 import { BackupPanel } from "@/components/settings/BackupPanel";
+import { OfflineQueuePanel } from "@/components/settings/OfflineQueuePanel";
 import { EnvironmentSelfCheck } from "@/components/settings/EnvironmentSelfCheck";
 import { HardwareSettingsTab } from "@/components/settings/HardwareSettingsTab";
 import { InvoicePreviewPanel } from "@/components/settings/InvoicePreviewPanel";
@@ -484,6 +485,7 @@ export function SettingsWorkspace({
       ) : null}
       {tab === "system" ? (
         <>
+          <OfflineQueuePanel />
           <BackupPanel />
           <EnvironmentSelfCheck />
           <SystemResetPanel />

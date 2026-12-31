@@ -39,6 +39,17 @@ export function rpcRejection(data: unknown, fallback: string): string | null {
   return KNOWN_ERRORS.find(([pattern]) => pattern.test(message))?.[1] ?? fallback;
 }
 
+/** An answer saying the database already holds this same operation. */
+export function isDuplicateAnswer(data: unknown): boolean {
+  const body = rpcBody(data);
+  return body.duplicate === true || body.is_duplicate === true || body.already_synced === true || body.already_processed === true;
+}
+
+/** Whether an answer from a function that always returns an object confirms the write. */
+export function confirmsWrite(data: unknown): boolean {
+  return Boolean(data) && typeof data === "object" && (!Array.isArray(data) || (data.length > 0 && typeof data[0] === "object" && data[0] !== null));
+}
+
 /** A function that exists but refers to a column or table its schema lacks. */
 export function isBrokenFunction(error: { code?: string } | null | undefined): boolean {
   return error?.code === "42703" || error?.code === "42P01" || error?.code === "42883";

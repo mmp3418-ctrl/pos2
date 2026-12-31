@@ -1,13 +1,17 @@
 import { readPosSession } from "@/lib/auth/pos-session";
 import { instanceScoped } from "@/lib/instance";
 import { isBrowserOffline, pingSupabaseReachability, subscribeConnectivity } from "@/lib/offline/connectivity";
+import { scheduleBackgroundSync } from "@/lib/offline/durable/background-sync";
+import { newId } from "@/lib/offline/durable/id";
+import { requestPersistentStorage } from "@/lib/offline/durable/persistence";
+import { withSyncKeys } from "@/lib/offline/durable/snapshot";
 import { applyEffect, revertEffect } from "@/lib/offline/effects";
 import { claimMirror, ensureMirror, invalidateMirror, refreshMirror, remapIds } from "@/lib/offline/mirror";
 import { OPERATION_MUTATION, OperationRejected, normalizeProductFields, planOperation, type Operation, type SyncItem } from "@/lib/offline/operations";
-import { drainQueue, isFailed, isUnsynced, withDependents } from "@/lib/offline/queue";
+import { drainQueue, isFailed, isUnsynced, withDependents, type Outcome } from "@/lib/offline/queue";
 import { deadline, isMissingFunction, isTransient, observe, type RemoteResponse } from "@/lib/offline/remote";
 import { UNKEYED_KINDS, hasAtomicSale, sendOperation } from "@/lib/offline/sender";
-import { localStoreAvailable, mutateState, readQueue, readState, type LocalState } from "@/lib/offline/store";
+import { localStoreAvailable, mutateState, readBackupQueue, readQueue, readState, stashOperation, type LocalState } from "@/lib/offline/store";
 import { MIRRORED_TABLES, emptyTables, type MirroredTable } from "@/lib/offline/tables";
 import { createSyncClient } from "@/lib/supabase/client";
 import { emitSyncEvent } from "@/lib/sync/bus";
@@ -22,17 +26,7 @@ const LOCK = instanceScoped("manzuma-sync-flush");
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const now = () => new Date().toISOString();
 
-export function newId(): string {
-  if (typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  // randomUUID is missing on plain-HTTP LAN addresses.
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+export { newId };
 
 function announce(items: SyncItem[]): void {
   if (items.length > 0) {
@@ -97,6 +91,9 @@ async function probeSupport(): Promise<Support | null> {
   if (isTransient(response)) {
     return null;
   }
+  if (response.error && (response.error.code === "28000" || response.status === 401)) {
+    return null;
+  }
   const keyed = !isMissingFunction(response) && response.status !== 404;
   const keyedSales = keyed || (await hasAtomicSale());
   if (keyedSales === null) {
@@ -112,6 +109,13 @@ async function detectSupport(): Promise<Support> {
   if (!support) {
     const { meta } = await readState([]);
     return { keyed: meta.keyed === true, full: meta.full === true, keyed_sales: meta.keyed === true || meta.keyed_sales === true };
+  }
+  if (!support.keyed) {
+    // A function this device has used does not vanish; the schema cache may be reloading.
+    const { meta } = await readState([]);
+    if (meta.full === true) {
+      return { keyed: true, full: true, keyed_sales: true };
+    }
   }
   await mutateState((state) => {
     state.meta = { ...state.meta, ...support };
@@ -129,13 +133,29 @@ export async function acceptsOnlySyncFunctions(): Promise<boolean> {
 
 const FULL_ONLY = new Set<SyncItem["kind"]>(["purchase_complete", "supplier_payment"]);
 
-async function flushOnce(): Promise<{ synced: number; interrupted: boolean }> {
+const repeatable = (item: SyncItem, { keyed, full, keyed_sales: keyedSales }: Support) =>
+  full || (!FULL_ONLY.has(item.kind) && (keyed || !UNKEYED_KINDS.has(item.kind) || (item.kind === "sale_complete" && keyedSales)));
+
+/** Whether sending an operation again cannot record it twice. */
+export async function isRepeatable(): Promise<(item: SyncItem) => boolean> {
+  const support = await detectSupport();
+  return (item) => repeatable(item, support);
+}
+
+/** Sends one operation outside the queue, for sales kept by the separate sales list. */
+export async function sendStandalone(item: SyncItem): Promise<Outcome> {
+  const support = await detectSupport();
+  return (await sendOperation(item, {}, support.full)).outcome;
+}
+
+async function flushOnce(force: boolean): Promise<{ synced: number; interrupted: boolean }> {
   const user = readPosSession()?.user;
   const queue = await readQueue();
   if (!user || !queue.some((i) => isUnsynced(i) && !isFailed(i))) {
     return { synced: 0, interrupted: false };
   }
-  const { keyed, full, keyed_sales: keyedSales } = await detectSupport();
+  const support = await detectSupport();
+  const { full } = support;
   if (isBrowserOffline()) {
     return { synced: 0, interrupted: true };
   }
@@ -146,8 +166,9 @@ async function flushOnce(): Promise<{ synced: number; interrupted: boolean }> {
     wait,
     now,
     offline: isBrowserOffline,
-    repeatable: (item) =>
-      full || (!FULL_ONLY.has(item.kind) && (keyed || !UNKEYED_KINDS.has(item.kind) || (item.kind === "sale_complete" && keyedSales))),
+    respectBackoff: !force,
+    jitter: Math.random,
+    repeatable: (item) => repeatable(item, support),
     allowed: (item) => readPosSession()?.user.id === user.id && (item.actor_id === user.id || user.role === "admin"),
     send: async (item) => {
       const sent = await sendOperation(item, ids, full);
@@ -186,17 +207,41 @@ async function flushOnce(): Promise<{ synced: number; interrupted: boolean }> {
     });
     announce(done);
   }
+  if (result.interrupted) {
+    void scheduleBackgroundSync();
+  }
   return result;
 }
 
 let flushing: Promise<void> | null = null;
 let again = false;
+let forced = false;
 
-/** Sends queued operations in order. Only one tab sends at a time. */
-export function flushQueue(): Promise<void> {
+async function exclusive(run: () => Promise<void>): Promise<void> {
+  if (!navigator.locks) {
+    return run();
+  }
+  let granted = false;
+  try {
+    await navigator.locks.request(LOCK, () => {
+      granted = true;
+      return run();
+    });
+  } catch (error) {
+    if (granted) {
+      throw error;
+    }
+    console.warn("sync lock unavailable", error);
+    await run();
+  }
+}
+
+/** Sends queued operations in order. Only one tab sends at a time. `force` skips the backoff. */
+export function flushQueue(options?: { force?: boolean }): Promise<void> {
   if (!localStoreAvailable() || isBrowserOffline()) {
     return Promise.resolve();
   }
+  forced ||= options?.force === true;
   if (flushing) {
     again = true;
     return flushing;
@@ -204,17 +249,20 @@ export function flushQueue(): Promise<void> {
   const run = async () => {
     do {
       again = false;
-      const { interrupted } = await flushOnce();
-      if (interrupted) {
+      const force = forced;
+      forced = false;
+      const { interrupted } = await flushOnce(force);
+      if (interrupted && !forced) {
         break;
       }
     } while (again && !isBrowserOffline());
   };
-  flushing = (navigator.locks ? navigator.locks.request(LOCK, run) : run())
+  flushing = exclusive(run)
     .then(() => undefined)
     .catch((error: unknown) => console.error("flushing the sync queue failed", error))
     .finally(() => {
       flushing = null;
+      forced = false;
     });
   return flushing;
 }
@@ -243,7 +291,7 @@ async function sendDirectly(build: Build, actorId: string, id: string): Promise<
   const at = now();
   const empty: LocalState = { tables: emptyTables(), queue: [], meta: { owner: null, pulled_at: null, seq: 0, columns: {}, ids: {} } };
   const operation = prepared(build(id, at, empty), empty, false);
-  const item = { ...operation, id, seq: 0, label: "", actor_id: actorId, status: "syncing", attempts: 1, error: null, created_at: at, creates: [], refs: [], effects: [] } as SyncItem;
+  const item = withSyncKeys({ ...operation, id, seq: 0, label: "", actor_id: actorId, status: "syncing", attempts: 1, error: null, created_at: at, creates: [], refs: [], effects: [] } as SyncItem);
   const { outcome } = await sendOperation(item, {}, true);
   if (outcome.status !== "synced") {
     return { error: outcome.error, item: null };
@@ -251,6 +299,43 @@ async function sendDirectly(build: Build, actorId: string, id: string): Promise<
   const done = { ...item, status: "synced", result: outcome.result ?? null } as SyncItem;
   announce([done]);
   return { error: null, item: done };
+}
+
+function queued(operation: Operation, plan: ReturnType<typeof planOperation>, id: string, seq: number, actorId: string, at: string): SyncItem {
+  return withSyncKeys({ ...operation, ...plan, id, seq, actor_id: actorId, status: "pending", attempts: 0, error: null, created_at: at } as SyncItem);
+}
+
+function afterEnqueue(): void {
+  void requestPersistentStorage();
+  void scheduleBackgroundSync();
+}
+
+/** Keeps a self-contained operation in the backup copies while the main store is unusable. */
+async function stash(build: Build, user: NonNullable<ReturnType<typeof readPosSession>>["user"], id: string): Promise<Submitted | null> {
+  const saved = await readBackupQueue();
+  const state: LocalState = { tables: emptyTables(), queue: saved.items, meta: { owner: null, pulled_at: null, columns: {}, ...saved.meta } };
+  claimMirror(state, user.id);
+  const existing = saved.items.find((item) => item.id === id);
+  if (existing) {
+    return { error: null, item: existing };
+  }
+  const at = now();
+  try {
+    const operation = prepared(build(id, at, state), state, true);
+    const plan = planOperation(state.tables, operation, { id, actor: user, now: at, newId });
+    const item = queued(operation, plan, id, saved.meta.seq + 1, user.id, at);
+    if (!(await stashOperation(item))) {
+      return null;
+    }
+    afterEnqueue();
+    return { error: null, item };
+  } catch (error) {
+    if (error instanceof OperationRejected) {
+      return { error: error.message, item: null };
+    }
+    console.error("saving operation to backup storage failed", error);
+    return null;
+  }
 }
 
 /**
@@ -263,29 +348,39 @@ export async function submitOperation(build: Build, options?: { id?: string; sta
   if (!user) {
     return null;
   }
+  const id = options?.id ?? newId();
   if (!(await ensureMirror())) {
+    if (isBrowserOffline() && options?.standalone && !localStoreAvailable()) {
+      return stash(build, user, id);
+    }
     if (!isBrowserOffline() || !localStoreAvailable()) {
-      return sendDirectly(build, user.id, options?.id ?? newId());
+      return sendDirectly(build, user.id, id);
     }
     // Operations that need no earlier records can still wait in the queue.
     if (!options?.standalone) {
       return options?.ownFallback ? null : { error: NO_LOCAL_COPY, item: null };
     }
-    await mutateState((state) => {
-      claimMirror(state, user.id);
-      state.meta = { ...state.meta, local_only: true };
-    });
+    try {
+      await mutateState((state) => {
+        claimMirror(state, user.id);
+        state.meta = { ...state.meta, local_only: true };
+      });
+    } catch (error) {
+      console.error("preparing local storage failed", error);
+      return (await stash(build, user, id)) ?? { error: "تعذر حفظ العملية على هذا الجهاز. تحقق من مساحة التخزين.", item: null };
+    }
   }
-  const id = options?.id ?? newId();
   const at = now();
   let item: SyncItem;
+  let fresh: SyncItem | null = null;
   try {
     item = await mutateState((state) => {
+      fresh = null;
       claimMirror(state, user.id);
       const existing = state.queue.find((i) => i.id === id);
       if (existing && isFailed(existing) && !existing.uncertain) {
         // Submitting the same operation again retries it.
-        const again: SyncItem = { ...existing, status: "pending", error: null };
+        const again: SyncItem = { ...existing, status: "pending", error: null, next_retry_at: null };
         state.queue = state.queue.map((i) => (i.id === id ? again : i));
         return again;
       }
@@ -298,8 +393,9 @@ export async function submitOperation(build: Build, options?: { id?: string; sta
       const plan = planOperation(state.tables, operation, { id, actor: user, now: at, newId });
       const seq = Math.max(state.meta.seq, state.queue.at(-1)?.seq ?? 0) + 1;
       state.meta = { ...state.meta, seq };
-      const next = { ...operation, ...plan, id, seq, actor_id: user.id, status: "pending", attempts: 0, error: null, created_at: at } as SyncItem;
+      const next = queued(operation, plan, id, seq, user.id, at);
       state.queue.push(next);
+      fresh = next;
       return next;
     });
   } catch (error) {
@@ -307,19 +403,29 @@ export async function submitOperation(build: Build, options?: { id?: string; sta
       return { error: error.message, item: null };
     }
     console.error("saving operation locally failed", error);
+    const unsaved = fresh as SyncItem | null;
+    if (unsaved && (await stashOperation(unsaved))) {
+      afterEnqueue();
+      return { error: null, item: unsaved };
+    }
     return { error: "تعذر حفظ العملية على هذا الجهاز. تحقق من مساحة التخزين.", item: null };
   }
+  void requestPersistentStorage();
 
   if (!isBrowserOffline()) {
-    await Promise.race([flushQueue(), wait(WAIT_MS), wentOffline()]);
+    await Promise.race([flushQueue({ force: true }), wait(WAIT_MS), wentOffline()]);
     const settled = await mutateState((state) => {
       const current = state.queue.find((i) => i.id === id) ?? item;
       const group = withDependents(state.queue, id);
-      if (isFailed(current) && !current.uncertain && group.length === 1) {
+      // Rejected on its first send while the caller waits; the form keeps the input.
+      if (fresh && isFailed(current) && !current.uncertain && !current.retry_count && group.length === 1) {
         drop(state, group);
         return { current, dropped: true };
       }
       return { current, dropped: false };
+    }).catch((error: unknown) => {
+      console.warn("reading the saved operation failed", error);
+      return { current: item, dropped: false };
     });
     if (settled.dropped) {
       invalidateMirror(touchedTables([item]));
@@ -328,6 +434,7 @@ export async function submitOperation(build: Build, options?: { id?: string; sta
     item = settled.current;
   }
   if (isUnsynced(item)) {
+    void scheduleBackgroundSync();
     announce([item]);
   }
   return { error: null, item };
@@ -335,12 +442,12 @@ export async function submitOperation(build: Build, options?: { id?: string; sta
 
 export async function retryOperation(id: string): Promise<void> {
   await mutateState((state) => {
-    state.queue = state.queue.map((i) => (i.id === id && isFailed(i) ? { ...i, status: "pending", error: null, uncertain: false } : i));
+    state.queue = state.queue.map((i) => (i.id === id && isFailed(i) ? { ...i, status: "pending", error: null, uncertain: false, next_retry_at: null } : i));
   });
   if (isBrowserOffline()) {
     await pingSupabaseReachability();
   }
-  await flushQueue();
+  await flushQueue({ force: true });
 }
 
 /** Removes a failed operation and those built on it, undoing their local effect. */
