@@ -87,6 +87,10 @@ supabase/rollback/019_pos_user_sessions_rollback.sql        التراجع عن 
 supabase/rollback/020_cross_device_sync_rollback.sql        التراجع عن الترحيل 020
 supabase/migrations/021_offline_sync.sql                    مفاتيح ودوال مزامنة العمليات دون تكرار
 supabase/rollback/021_offline_sync_rollback.sql             التراجع عن الترحيل 021
+supabase/migrations/022_pinned_pos_items.sql                الأصناف المثبتة في نقطة البيع
+supabase/rollback/022_pinned_pos_items_rollback.sql         التراجع عن الترحيل 022
+supabase/compat/pos2_pinned_items.sql                       الأصناف المثبتة على المخطط المختصر
+supabase/compat/pos2_pinned_items_rollback.sql              التراجع عن مثبتات المخطط المختصر
 supabase/compat/pos2_compat.sql                             ترقية المخطط المختصر (sell_price وopened_by)
 supabase/compat/pos2_compat_rollback.sql                    التراجع عن ترقية المخطط المختصر
 public/manifest.webmanifest                                بيان تطبيق الويب القابل للتثبيت
@@ -143,6 +147,7 @@ supabase/migrations/018_setup_options_documents.sql
 supabase/migrations/019_pos_user_sessions.sql
 supabase/migrations/020_cross_device_sync.sql
 supabase/migrations/021_offline_sync.sql
+supabase/migrations/022_pinned_pos_items.sql
 ```
 
 ثم نفّذ الاستعلام. الملف قابل لإعادة التشغيل.
@@ -192,7 +197,8 @@ npm run dev
 
 1. خذ نسخة احتياطية من قاعدة البيانات.
 2. نفّذ `supabase/compat/pos2_compat.sql` وحده في Supabase SQL Editor. لا تنفّذ ملفات `supabase/migrations/` على هذا المخطط. الملف يعمل في معاملة واحدة ويقبل إعادة التشغيل.
-3. أعد تحميل التطبيق. الجلسات المفتوحة قبله تنتهي ويلزم تسجيل الدخول من جديد بكلمات المرور نفسها.
+3. نفّذ `supabase/compat/pos2_pinned_items.sql` بعده لتفعيل مزامنة الأصناف المثبتة. بدونه تعمل المثبتات محفوظة على كل جهاز.
+4. أعد تحميل التطبيق. الجلسات المفتوحة قبله تنتهي ويلزم تسجيل الدخول من جديد بكلمات المرور نفسها.
 
 ما يفعله الملف:
 

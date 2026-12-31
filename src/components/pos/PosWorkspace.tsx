@@ -8,6 +8,7 @@ import { Icon } from "@/components/ui/Icon";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { BarcodeField } from "@/components/pos/BarcodeField";
 import { CartPanel } from "@/components/pos/CartPanel";
+import { PinnedEditor, PinnedRail, usePinnedItems } from "@/components/pos/PinnedItems";
 import { ProductCatalog } from "@/components/pos/ProductCatalog";
 import { ShiftGate, type OpenShift } from "@/components/pos/ShiftGate";
 import { SplitBillSheet } from "@/components/pos/SplitBillSheet";
@@ -160,8 +161,13 @@ export function PosWorkspace({
   const [lastReceiptReady, setLastReceiptReady] = useState(false);
   const [reprintLast, setReprintLast] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
+  const [pinnedEditorOpen, setPinnedEditorOpen] = useState(false);
+  const pinned = usePinnedItems();
   const [splitOpen, setSplitOpen] = useState(false);
   const [hardwareMessage, setHardwareMessage] = useState<string | null>(null);
+  const [pinnedEditorOpen, setPinnedEditorOpen] = useState(false);
+  const [pinNotice, setPinNotice] = useState<string | null>(null);
+  const pinned = usePinnedItems();
   const checkoutLock = useRef(false);
   // Retrying the same cart after an unclear failure reuses its key.
   const checkoutAttempt = useRef<{ cart: string; key: string } | null>(null);
@@ -851,8 +857,24 @@ export function PosWorkspace({
           }
         />
 
+        {pinNotice ? (
+          <p role="alert" className="text-sm font-medium text-zinc-900">
+            {pinNotice}
+          </p>
+        ) : null}
+
         <div className="grid min-h-0 flex-1 gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(25rem,1fr)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_minmax(28rem,34rem)]">
+          <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:flex-row">
+          <PinnedRail
+            products={products}
+            lowStockAt={storeSettings.low_stock_alert_enabled ? storeSettings.low_stock_threshold : null}
+            disabled={workspaceDisabled}
+            onAdd={addProduct}
+            onEdit={() => setPinnedEditorOpen(true)}
+          />
           <ProductCatalog
+            pinned={pinned.refs}
+            onPinNotice={setPinNotice}
             barcodeField={
               <BarcodeField
                 value={barcode}
@@ -873,6 +895,7 @@ export function PosWorkspace({
             onSearchChange={setSearch}
             onAddProduct={addProduct}
           />
+          </div>
           <div className="hidden min-h-0 lg:flex">{renderCart()}</div>
         </div>
       </div>
@@ -913,6 +936,18 @@ export function PosWorkspace({
           </div>
         </div>
       ) : null}
+
+      <PinnedEditor open={pinnedEditorOpen} products={products} onClose={() => setPinnedEditorOpen(false)} />
+
+      <PinnedEditor
+        open={pinnedEditorOpen}
+        products={products}
+        items={pinned.items}
+        notice={pinned.notice}
+        onClose={() => setPinnedEditorOpen(false)}
+        onToggle={pinned.toggle}
+        onMove={pinned.move}
+      />
 
       <SplitBillSheet
         key={splitOpen ? `split-${totals.totalMinor}` : "split-closed"}

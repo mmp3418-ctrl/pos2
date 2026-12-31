@@ -13,6 +13,7 @@ import {
   EyeOff,
   PackageOpen,
   Pencil,
+  Pin,
   Plus,
   Printer,
   RotateCcw,
@@ -27,6 +28,7 @@ import { BarcodeLabelsModal } from "@/components/products/BarcodeLabelsModal";
 import { CategoriesModal } from "@/components/products/CategoriesModal";
 import { ProductFormModal } from "@/components/products/ProductFormModal";
 import { StockAdjustmentModal } from "@/components/products/StockAdjustmentModal";
+import { PinnedEditor, PinToggle, usePinnedItems } from "@/components/pos/PinnedItems";
 import { Icon } from "@/components/ui/Icon";
 import { loadProductsModule, setProductActive } from "@/lib/data/inventory";
 import { formatCurrency, normalizeBarcodeInput } from "@/lib/format";
@@ -35,6 +37,7 @@ import { catalogToCsv } from "@/lib/products/csv";
 import { importCatalogFile } from "@/lib/products/import-catalog";
 import { openAddProduct, openBarcodePreview } from "@/lib/products/add-product-ui";
 import type { CatalogCategory, CatalogProduct, CatalogStore } from "@/lib/products/types";
+import type { PosProduct } from "@/lib/pos/types";
 import { formatQty, milliToQtyString, qtyToMilli } from "@/lib/qty";
 import { createClient } from "@/lib/supabase/client";
 import { useAppSync, useDomainSync } from "@/providers/AppSyncProvider";
@@ -91,6 +94,28 @@ export function ProductsWorkspace({
 }: ProductsWorkspaceProps) {
   const { storeSettings, profile } = useAppSync();
   const isAdmin = (profile.role || role) === "admin";
+  const pinned = usePinnedItems();
+  const [pinnedEditorOpen, setPinnedEditorOpen] = useState(false);
+  const [pinNotice, setPinNotice] = useState<string | null>(null);
+  // The pinned selector lists active products with stock in whole units, as the POS catalog does.
+  const pinnable = useMemo<PosProduct[]>(
+    () =>
+      products
+        .filter((product) => product.is_active)
+        .map((product) => ({
+          id: product.id,
+          category_id: product.category_id,
+          name: product.name,
+          barcode: product.barcode,
+          sku: product.sku ?? null,
+          sale_price_minor: product.sale_price_minor,
+          wholesale_price_minor: product.wholesale_price_minor,
+          cost_price_minor: product.cost_price_minor,
+          stock_qty: product.stock_qty_milli / 1000,
+          is_active: product.is_active,
+        })),
+    [products],
+  );
   const liveStore = useMemo(
     () => ({
       ...store,
@@ -314,6 +339,10 @@ export function ProductsWorkspace({
         <Icon icon={Download} />
         تصدير
       </button>
+      <button type="button" onClick={() => setPinnedEditorOpen(true)} className="btn-secondary">
+        <Icon icon={Pin} />
+        تعديل المثبتات
+      </button>
       <button
         type="button"
         onClick={() => {
@@ -501,6 +530,7 @@ export function ProductsWorkspace({
                               </>
                             ) : null}
                             <RowAction icon={Barcode} label="ملصق" name={product.name} onClick={() => previewLabel(product)} />
+                            {product.is_active ? <PinToggle productId={product.id} name={product.name} refs={pinned.refs} onNotice={setPinNotice} className="size-10 min-h-10" /> : null}
                             {isAdmin ? (
                               <RowAction
                                 icon={product.is_active ? EyeOff : Eye}
@@ -546,6 +576,13 @@ export function ProductsWorkspace({
           </>
         )}
       </section>
+
+      {pinNotice ? (
+        <p role="alert" className="text-sm font-medium text-zinc-900">
+          {pinNotice}
+        </p>
+      ) : null}
+      <PinnedEditor open={pinnedEditorOpen} products={pinnable} onClose={() => setPinnedEditorOpen(false)} />
 
       {isAdmin ? (
         <>
