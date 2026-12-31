@@ -8,6 +8,7 @@ import { SettingsFeedback, SettingsSection } from "@/components/settings/Setting
 import { Icon } from "@/components/ui/Icon";
 import { HARDWARE_CHANGE_EVENT } from "@/lib/hardware/storage";
 import { kvGet, kvSet } from "@/lib/offline-db";
+import { isOnline } from "@/lib/offline/connectivity";
 import { countUnsynced } from "@/lib/offline/reconnect-sync";
 
 type HealthState = {
@@ -37,7 +38,7 @@ async function checkDevice(): Promise<DeviceState> {
   const probe = Date.now();
   const storage = (await kvSet("health.probe", probe)) && (await kvGet<number>("health.probe")) === probe;
   return {
-    online: navigator.onLine,
+    online: isOnline(),
     storage,
     secure: window.isSecureContext,
     unsynced: await countUnsynced().catch((cause: unknown) => {
@@ -59,6 +60,10 @@ async function checkServer(): Promise<HealthState> {
   return body;
 }
 
+function checkAll() {
+  return Promise.allSettled([checkServer(), checkDevice()]);
+}
+
 export function EnvironmentSelfCheck() {
   const [health, setHealth] = useState<HealthState | null>(null);
   const [device, setDevice] = useState<DeviceState | null>(null);
@@ -66,10 +71,7 @@ export function EnvironmentSelfCheck() {
   const [pending, setPending] = useState(true);
   const printMode = useSyncExternalStore(subscribePrintMode, defaultPrintFormat, () => "thermal");
 
-  const run = useCallback(async () => {
-    setPending(true);
-    setError(null);
-    const [server, local] = await Promise.allSettled([checkServer(), checkDevice()]);
+  const show = useCallback(([server, local]: Awaited<ReturnType<typeof checkAll>>) => {
     setDevice(local.status === "fulfilled" ? local.value : null);
     if (server.status === "fulfilled") {
       setHealth(server.value);
@@ -81,9 +83,15 @@ export function EnvironmentSelfCheck() {
     setPending(false);
   }, []);
 
+  function run() {
+    setPending(true);
+    setError(null);
+    void checkAll().then(show);
+  }
+
   useEffect(() => {
-    void run();
-  }, [run]);
+    void checkAll().then(show);
+  }, [show]);
 
   const describe = (ready: boolean | undefined, fallback = "غير متاح", ok = "جاهز") =>
     pending ? "جارٍ الفحص..." : ready === undefined ? "—" : ready ? ok : fallback;
@@ -109,7 +117,7 @@ export function EnvironmentSelfCheck() {
       title="الفحص الذاتي للبيئة"
       flush
       action={
-        <button type="button" disabled={pending} onClick={() => void run()} className="btn-secondary">
+        <button type="button" disabled={pending} onClick={run} className="btn-secondary">
           <Icon icon={RefreshCw} />
           {pending ? "جارٍ الفحص..." : "إعادة الفحص"}
         </button>

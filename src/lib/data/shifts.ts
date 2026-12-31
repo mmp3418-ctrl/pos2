@@ -4,14 +4,15 @@ import { getCurrencyScale, minorToDecimalString, parseMoneyInput } from "@/lib/m
 import { loadStoreSettings } from "@/lib/data/settings";
 import { expectedCashMinor } from "@/lib/math";
 import { submitOperation } from "@/lib/offline/engine";
+import { hasMirror } from "@/lib/offline/mirror";
 import { readerFor } from "@/lib/offline/reader";
 import { loadOpenShift as readOpenShift, openShift } from "@/lib/pos/shifts";
 import { isMissingColumn } from "@/lib/sales/schema";
 
 export { openShift };
 
-export async function loadOpenShift(db: AppDb, userId: string) {
-  return readOpenShift(await readerFor(db, ["shifts"]), userId);
+export async function loadOpenShift(db: AppDb, userId: string, options?: { localOnly?: boolean }) {
+  return readOpenShift(await readerFor(db, ["shifts"], options), userId);
 }
 
 export type LiveShift = {
@@ -29,10 +30,13 @@ export async function openCashierShift(
   userId: string,
   openingCash: string,
 ) {
-  const local = await submitOperation((id, at) => ({
-    kind: "shift_open",
-    payload: { id, user_id: userId, opening_cash: openingCash, opened_at: at },
-  }));
+  const local = await submitOperation(
+    (id, at) => ({
+      kind: "shift_open",
+      payload: { id, user_id: userId, opening_cash: openingCash, opened_at: at },
+    }),
+    { standalone: true },
+  );
   if (local) {
     if (local.item?.kind !== "shift_open") {
       return { shift: null, error: local.error };
@@ -55,8 +59,25 @@ export async function loadLiveShift(
   currency: string,
   locale: string,
 ): Promise<LiveShift | null> {
-  const db = await readerFor(remote, ["shifts", "sales", "expenses"]);
-  const { shift } = await readOpenShift(db, userId);
+  return (await readLiveShift(remote, userId, currency, locale)) ?? null;
+}
+
+/** Undefined when the shift could not be read. */
+export async function readLiveShift(
+  remote: AppDb,
+  userId: string,
+  currency: string,
+  locale: string,
+  options?: { localOnly?: boolean },
+): Promise<LiveShift | null | undefined> {
+  if (options?.localOnly && !(await hasMirror())) {
+    return undefined;
+  }
+  const db = await readerFor(remote, ["shifts", "sales", "expenses"], options);
+  const { shift, error } = await readOpenShift(db, userId);
+  if (error) {
+    return undefined;
+  }
   if (!shift) {
     return null;
   }

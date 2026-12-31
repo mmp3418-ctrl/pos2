@@ -1,13 +1,12 @@
 "use client";
 
-import { FormEvent, useCallback, useState } from "react";
-import { useRouter } from "next/navigation";
+import { FormEvent, useCallback, useRef, useState } from "react";
 import { LockOpen } from "lucide-react";
 
 import { Icon } from "@/components/ui/Icon";
 import { minorToDecimalString, parseMoneyInput } from "@/lib/money";
 import { loadOpenShift, openCashierShift } from "@/lib/data/shifts";
-import { isBrowserOffline } from "@/lib/offline/connectivity";
+import { hasMirror } from "@/lib/offline/mirror";
 import { createClient } from "@/lib/supabase/client";
 import { useDomainSync } from "@/providers/AppSyncProvider";
 import type { Shift } from "@/types/database";
@@ -29,31 +28,46 @@ export function ShiftGate({
   onShiftChange,
   onReadyChange,
 }: ShiftGateProps) {
-  const router = useRouter();
   const [shift, setShift] = useState<OpenShift | null>(initialShift);
+  const known = useRef<OpenShift | null>(initialShift);
   const [openingCash, setOpeningCash] = useState("0");
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isPending, setIsPending] = useState(false);
 
+  const show = useCallback(
+    (next: OpenShift | null) => {
+      known.current = next;
+      setShift(next);
+      onShiftChange(next);
+      setIsLoading(false);
+      onReadyChange?.(true);
+    },
+    [onReadyChange, onShiftChange],
+  );
+
   const refreshShift = useCallback(async () => {
     const supabase = createClient();
+    if (await hasMirror()) {
+      const saved = await loadOpenShift(supabase, userId, { localOnly: true });
+      if (!saved.error) {
+        show(saved.shift);
+      }
+    } else if (known.current) {
+      show(known.current);
+    }
     const { shift: data, error: queryError } = await loadOpenShift(supabase, userId);
 
     if (queryError) {
+      // An unanswered check keeps the shift already known.
       setError(queryError);
-      setShift(null);
-      onShiftChange(null);
-      setIsLoading(false);
-      onReadyChange?.(true);
+      show(known.current);
       return;
     }
 
-    setShift(data);
-    onShiftChange(data);
-    setIsLoading(false);
-    onReadyChange?.(true);
-  }, [onReadyChange, onShiftChange, userId]);
+    setError(null);
+    show(data);
+  }, [show, userId]);
 
   useDomainSync(["shifts"], refreshShift);
 
@@ -86,12 +100,7 @@ export function ShiftGate({
         return;
       }
 
-      setShift(data);
-      onShiftChange(data);
-      // Refreshing offline would reload the page and drop the cart.
-      if (!isBrowserOffline()) {
-        router.refresh();
-      }
+      show(data);
     } catch {
       setError("تعذر فتح الوردية. حاول مرة أخرى.");
     } finally {

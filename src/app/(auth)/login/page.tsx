@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { connection } from "next/server";
 import { Store } from "lucide-react";
 
 import { Icon } from "@/components/ui/Icon";
@@ -42,6 +43,8 @@ async function LoginBrand() {
     return <LoginBrandMark branding={FALLBACK_BRANDING} />;
   }
 
+  // The store name is read per request, so a rename shows up without a rebuild.
+  await connection();
   const branding = await loadPublicStoreBranding(createPublicClient());
   return <LoginBrandMark branding={branding} />;
 }

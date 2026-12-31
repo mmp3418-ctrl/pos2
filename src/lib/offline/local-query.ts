@@ -83,6 +83,10 @@ export class LocalQuery implements PromiseLike<QueryResult> {
     return this;
   }
 
+  retry(): this {
+    return this;
+  }
+
   abortSignal(): this {
     return this;
   }

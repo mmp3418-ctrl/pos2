@@ -25,12 +25,12 @@ export function toWesternDigits(value: string): string {
 
 /**
  * Normalize barcode / SKU scanner input for lookup.
- * Converts Arabic-Indic digits, strips control characters and whitespace,
+ * Converts Arabic-Indic digits, strips control and invisible direction characters and whitespace,
  * and keeps Latin letters in a consistent uppercase form.
  */
 export function normalizeBarcodeInput(raw: string): string {
   return toWesternDigits(raw)
-    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, "")
     .replace(/\s+/g, "")
     .trim()
     .toUpperCase();

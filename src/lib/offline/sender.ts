@@ -3,10 +3,12 @@ import { adaptColumns } from "@/lib/offline/columns";
 import { remapItem } from "@/lib/offline/mirror";
 import type { OperationPayloads, SyncItem } from "@/lib/offline/operations";
 import type { Outcome } from "@/lib/offline/queue";
+import { asFields, compactShiftArgs, isBrokenFunction, rpcBody, rpcRejection, saleAnswer, salePayload, saleStatus, shiftAnswer } from "@/lib/offline/rpc-contracts";
 import { deadline, describeRemoteError, isMissingFunction, isTransient, mayHaveApplied, observe, type RemoteResponse } from "@/lib/offline/remote";
 import type { MirrorMeta } from "@/lib/offline/store";
 import type { MirroredTable } from "@/lib/offline/tables";
 import { createSyncClient } from "@/lib/supabase/client";
+import { normalizeBarcodeInput } from "@/lib/utils";
 
 type Fields = Record<string, unknown>;
 type Sent = { outcome: Outcome; ids?: Record<string, string> };
@@ -14,8 +16,7 @@ type Sent = { outcome: Outcome; ids?: Record<string, string> };
 const NETWORK = "تعذر الوصول إلى الخادم. ستتم إعادة المحاولة تلقائيًا.";
 const UNCERTAIN = "انقطع الاتصال أثناء الإرسال وقد تكون العملية سُجّلت. راجع السجل قبل إعادة المحاولة.";
 const FAILED = "رفضت قاعدة البيانات هذه العملية.";
-
-const asFields = (value: unknown): Fields => (value && typeof value === "object" && !Array.isArray(value) ? (value as Fields) : {});
+const SESSION_EXPIRED = "انتهت الجلسة. سجّل الدخول مجددًا لإكمال المزامنة.";
 
 class Stop {
   readonly outcome: Outcome;
@@ -32,7 +33,7 @@ function failure(response: RemoteResponse, keyed = true): Stop {
   }
   const code = response.error?.code ?? "";
   if (code === "28000" || response.status === 401) {
-    return new Stop({ status: "retry", error: "انتهت الجلسة. سجّل الدخول مجددًا لإكمال المزامنة." });
+    return new Stop({ status: "retry", error: SESSION_EXPIRED, final: true });
   }
   console.warn("sync rejected", code, response.error?.message);
   return new Stop({ status: code === "23505" ? "conflict" : "failed", error: describeRemoteError(response.error, FAILED) });
@@ -53,13 +54,22 @@ async function must<T = unknown>(request: PromiseLike<unknown>, keyed = true): P
 const db = () => createSyncClient();
 const rpc = (name: string, args: Fields) => send(db().rpc(name, args).abortSignal(deadline()));
 
+/** Some functions report failure inside a successful response. */
+function accepted(data: unknown): unknown {
+  const rejection = rpcRejection(data, FAILED);
+  if (rejection) {
+    throw new Stop({ status: "failed", error: rejection });
+  }
+  return data;
+}
+
 /** Tries each signature in turn until the database knows one. */
 async function firstKnown(candidates: Array<[string, Fields, boolean]>): Promise<unknown> {
   let last: RemoteResponse | null = null;
   for (const [name, args, keyed] of candidates) {
     last = await rpc(name, args);
     if (!last.error) {
-      return last.data;
+      return accepted(last.data);
     }
     if (!isMissingFunction(last)) {
       throw failure(last, keyed);
@@ -100,7 +110,18 @@ async function insertOnce(table: MirroredTable, id: string, fields: Fields): Pro
 }
 
 async function update(table: MirroredTable, id: string, fields: Fields): Promise<void> {
-  const response = await adaptive(table, fields, (body) => db().from(table).update(body).eq("id", id).select("id").abortSignal(deadline()));
+  let empty = Object.keys(fields).length === 0;
+  if (empty) {
+    return;
+  }
+  const response = await adaptive(table, fields, (body) => {
+    // Every changed field is one this database does not store.
+    empty = Object.keys(body).length === 0;
+    return empty ? Promise.resolve({ data: [], error: null, status: 200 }) : db().from(table).update(body).eq("id", id).select("id").abortSignal(deadline());
+  });
+  if (empty) {
+    return;
+  }
   if (response.error) {
     throw failure(response);
   }
@@ -109,28 +130,87 @@ async function update(table: MirroredTable, id: string, fields: Fields): Promise
   }
 }
 
-async function guardBarcode(id: string, barcode: unknown): Promise<void> {
-  if (typeof barcode !== "string" || !barcode.trim()) {
-    return;
+const CODES = { barcode: "هذا الباركود مستخدم لصنف آخر.", sku: "رمز الصنف (SKU) مستخدم لصنف آخر." } as const;
+
+/** Product fields with normalized codes. Fails when another product holds one of them. */
+async function productFields(id: string, fields: Fields): Promise<Fields> {
+  const next = { ...fields };
+  for (const key of ["barcode", "sku"] as const) {
+    if (fields[key] === undefined) {
+      continue;
+    }
+    const code = normalizeBarcodeInput(typeof fields[key] === "string" ? (fields[key] as string) : "");
+    next[key] = code || null;
+    if (!code) {
+      continue;
+    }
+    // Case-insensitive, for codes stored before they were normalized.
+    const lookup = db().from("products").select("id");
+    // PostgREST reads * as a wildcard in patterns.
+    const matching = code.includes("*") ? lookup.eq(key, code) : lookup.ilike(key, code.replace(/[\\%_]/g, "\\$&"));
+    const response = await send<unknown[]>(matching.neq("id", id).limit(1).abortSignal(deadline()));
+    if (key === "sku" && response.error?.code === "42703") {
+      continue;
+    }
+    if (response.error) {
+      throw failure(response);
+    }
+    if (response.data && response.data.length > 0) {
+      throw new Stop({ status: "conflict", error: CODES[key] });
+    }
   }
-  const taken = await must<unknown[]>(db().from("products").select("id").eq("barcode", barcode.trim()).neq("id", id).limit(1).abortSignal(deadline()));
-  if (taken && taken.length > 0) {
-    throw new Stop({ status: "conflict", error: "هذا الباركود مستخدم لصنف آخر." });
-  }
+  return next;
 }
 
 async function findRow(table: MirroredTable, id: string): Promise<Fields | null> {
   return must<Fields>(db().from(table).select("*").eq("id", id).abortSignal(deadline()).maybeSingle());
 }
 
+const shiftOwner = (shift: Fields) => shift.cashier_id ?? shift.user_id ?? shift.opened_by ?? null;
+
+async function findShiftByKey(key: string): Promise<Fields | null> {
+  const response = await send<Fields[]>(db().from("shifts").select("*").eq("client_sync_id", key).limit(1).abortSignal(deadline()));
+  if (response.error?.code === "42703") {
+    return null;
+  }
+  if (response.error) {
+    throw failure(response);
+  }
+  return response.data?.[0] ?? null;
+}
+
+/**
+ * Opens a shift where the app's own upsert_shift_sync is absent. The compact
+ * schema's function rewrites a shift it already knows and hands back any open
+ * shift, so it is called only for a new shift and its answer is checked.
+ */
 async function openShiftLegacy(p: OperationPayloads["shift_open"]): Promise<string> {
-  if (await findRow("shifts", p.id)) {
-    return p.id;
+  const known = (await findRow("shifts", p.id)) ?? (await findShiftByKey(p.id));
+  if (known) {
+    return String(known.id);
   }
   const open = (await must<Fields[]>(db().from("shifts").select("*").eq("status", "open").limit(200).abortSignal(deadline()))) ?? [];
-  const mine = open.find((s) => (s.cashier_id ?? s.user_id ?? s.opened_by) === p.user_id);
+  const mine = open.find((s) => shiftOwner(s) === p.user_id);
   if (mine) {
     return String(mine.id);
+  }
+  if (open.length === 0) {
+    const answer = await rpc("upsert_shift_sync", compactShiftArgs({ clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash }));
+    if (answer.error && !isMissingFunction(answer) && !isBrokenFunction(answer.error)) {
+      throw failure(answer);
+    }
+    if (!answer.error) {
+      accepted(answer.data);
+      const id = shiftAnswer(answer.data);
+      const shift = (id ? await findRow("shifts", id) : null) ?? (await findShiftByKey(p.id));
+      if (shift && shiftOwner(shift) === p.user_id) {
+        return String(shift.id);
+      }
+      if (shift && shiftOwner(shift) === null && shift.client_sync_id === p.id) {
+        await update("shifts", String(shift.id), { opened_by: p.user_id });
+        return String(shift.id);
+      }
+    }
   }
   const row: Fields = { id: p.id, client_sync_id: p.id, cashier_id: p.user_id, status: "open", opening_cash: p.opening_cash, opened_at: p.opened_at };
   let response = await adaptive("shifts", row, (body) => db().from("shifts").insert(body).abortSignal(deadline()));
@@ -151,9 +231,27 @@ async function closeShiftLegacy(p: OperationPayloads["shift_close"], local: Fiel
   if (shift.status === "closed") {
     return;
   }
+  const compact = "opened_by" in shift && !("cashier_id" in shift);
+  // Given an unknown key, the compact schema's function would insert another shift.
+  if (compact && typeof shift.client_sync_id === "string" && shift.client_sync_id && typeof shift.opened_by === "string") {
+    const answer = await rpc("upsert_shift_sync", compactShiftArgs({
+      clientSyncId: shift.client_sync_id, owner: shift.opened_by, status: "closed",
+      openingCash: shift.opening_cash, closingCash: p.closing_cash, notes: p.notes || shift.notes,
+    }));
+    if (answer.error && !isMissingFunction(answer) && !isBrokenFunction(answer.error)) {
+      throw failure(answer);
+    }
+    if (!answer.error) {
+      accepted(answer.data);
+      if ((await findRow("shifts", p.id))?.status === "closed") {
+        return;
+      }
+    }
+  }
   for (const args of [{ p_shift_id: p.id, p_closing_cash: p.closing_cash, p_notes: p.notes }, { p_shift_id: p.id, p_actual_cash: p.closing_cash }]) {
     const response = await rpc("close_shift", args);
     if (!response.error) {
+      accepted(response.data);
       return;
     }
     if (!isMissingFunction(response)) {
@@ -161,7 +259,7 @@ async function closeShiftLegacy(p: OperationPayloads["shift_close"], local: Fiel
     }
   }
   // Only the compact schema, which has no closing function, is written directly.
-  if (!("opened_by" in shift) || "cashier_id" in shift) {
+  if (!compact) {
     throw failure({ data: null, error: { code: "PGRST202" }, status: 404 });
   }
   const totals = Object.fromEntries(["expected_cash", "difference", "sales_total"].filter((key) => key in shift && local[key] != null).map((key) => [key, local[key]]));
@@ -186,27 +284,70 @@ async function saleRow(id: string): Promise<Fields> {
     subtotal: sale.subtotal,
     discount: sale.discount,
     total: sale.total,
-    paid_amount: sale.paid_amount,
+    paid_amount: sale.paid_amount ?? sale.total,
     remaining_amount: sale.remaining_amount ?? 0,
-    status: sale.status === "completed" ? "paid" : (sale.status ?? "paid"),
+    status: saleStatus(sale.status),
     payment_method: sale.payment_method,
   };
 }
 
-async function completeSale(key: string, p: OperationPayloads["sale_complete"]): Promise<Fields> {
+/** The id of a sale already recorded under this key. */
+async function recordedSale(key: string): Promise<string | null> {
+  for (const column of ["idempotency_key", "client_sync_id"]) {
+    const response = await send<Fields[]>(db().from("sales").select("id").eq(column, key).limit(1).abortSignal(deadline()));
+    if (response.error && !["42703", "22P02", "42501"].includes(response.error.code ?? "")) {
+      throw failure(response);
+    }
+    const id = response.data?.[0]?.id;
+    if (typeof id === "string") {
+      return id;
+    }
+  }
+  return null;
+}
+
+/** Whether create_sale_atomic is installed. A read-only call never records a sale. */
+export async function hasAtomicSale(): Promise<boolean | null> {
+  const response = await send(db().rpc("create_sale_atomic", { p_payload: {} }, { get: true }).abortSignal(deadline()));
+  if (isTransient(response)) {
+    return null;
+  }
+  return !isMissingFunction(response) && !isBrokenFunction(response.error) && response.status !== 404 && response.error?.code !== "42501";
+}
+
+async function recordSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null): Promise<unknown> {
   const base = { p_shift_id: p.shift_id, p_discount: p.discount, p_payment_method: p.payment_method, p_items: p.items, p_customer_id: p.customer_id };
-  const result = await firstKnown([
+  const atomic = await rpc("create_sale_atomic", { p_payload: salePayload(key, p, actorId) });
+  if (!atomic.error) {
+    return accepted(atomic.data);
+  }
+  // A raised error rolls the whole sale back, so the next function may try.
+  if (!isMissingFunction(atomic) && !isBrokenFunction(atomic.error)) {
+    throw failure(atomic);
+  }
+  return firstKnown([
     ["complete_sale_instant", { ...base, p_idempotency_key: key, p_paid_amount: p.paid_amount, p_store_snapshot: p.store_snapshot, p_occurred_at: p.created_at }, true],
     ["complete_sale_instant_keyed", { ...base, p_idempotency_key: key }, true],
     ["complete_sale_instant", base, false],
     ["complete_sale", { ...base, p_paid_amount: p.paid_amount }, false],
   ]);
-  const fields = asFields(result);
-  const id = fields.sale_id ?? fields.id ?? (typeof result === "string" ? result : null);
-  if (typeof id !== "string") {
+}
+
+async function completeSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null, repeated: boolean): Promise<Fields> {
+  const earlier = repeated ? await recordedSale(key) : null;
+  if (earlier) {
+    return saleRow(earlier);
+  }
+  const answer = saleAnswer(await recordSale(key, p, actorId));
+  const { fields } = answer;
+  const id = answer.id ?? (await recordedSale(key).catch(() => {
+    console.warn("recorded sale could not be looked up");
+    return null;
+  }));
+  if (!id) {
     throw new Stop({ status: "conflict", error: UNCERTAIN, uncertain: true });
   }
-  if (fields.invoice_number != null && fields.total != null && fields.status !== "completed") {
+  if (fields.invoice_number != null && fields.total != null && fields.paid_amount != null && saleStatus(fields.status) === fields.status) {
     return { ...fields, sale_id: id, invoice_number: String(fields.invoice_number) };
   }
   try {
@@ -214,7 +355,7 @@ async function completeSale(key: string, p: OperationPayloads["sale_complete"]):
   } catch (error) {
     // The sale is recorded; only its details are missing.
     console.warn("sale details unavailable after sync", error instanceof Stop ? error.outcome.status : error);
-    return { ...fields, sale_id: id };
+    return { ...fields, sale_id: id, status: saleStatus(fields.status) };
   }
 }
 
@@ -229,12 +370,12 @@ async function refundLines(p: OperationPayloads["sale_refund"]): Promise<Fields[
 async function keyedOperation(key: string, kind: string, payload: Fields, legacy: () => Promise<Array<[string, Fields, boolean]>>): Promise<Fields> {
   const response = await rpc("sync_operation", { p_key: key, p_kind: kind, p_payload: payload });
   if (!response.error) {
-    return asFields(response.data);
+    return rpcBody(accepted(response.data));
   }
   if (!isMissingFunction(response)) {
     throw failure(response);
   }
-  return asFields(await firstKnown(await legacy()));
+  return rpcBody(await firstKnown(await legacy()));
 }
 
 const synced = (result: Fields | null = null, ids?: Record<string, string>): Sent => ({ outcome: { status: "synced", result }, ids });
@@ -243,7 +384,7 @@ const mapping = (local: string, remote: unknown) => (typeof remote === "string" 
 const OWN_FUNCTION = new Set<SyncItem["kind"]>(["shift_open", "shift_close", "sale_complete"]);
 
 async function dispatchFull(item: SyncItem): Promise<Sent> {
-  const result = asFields(await must(db().rpc("sync_operation", { p_key: item.id, p_kind: item.kind, p_payload: item.payload }).abortSignal(deadline())));
+  const result = asFields(accepted(await must(db().rpc("sync_operation", { p_key: item.id, p_kind: item.kind, p_payload: item.payload }).abortSignal(deadline()))));
   return synced(result, mapping(item.id, result.refund_id ?? result.payment_id ?? result.purchase_id ?? result.id));
 }
 
@@ -254,8 +395,7 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
   switch (item.kind) {
     case "product_create": {
       const p = item.payload;
-      await guardBarcode(p.id, p.fields.barcode);
-      await insertOnce("products", p.id, { ...p.fields, stock_qty: p.opening_stock });
+      await insertOnce("products", p.id, { ...(await productFields(p.id, p.fields)), stock_qty: p.opening_stock });
       if (fixed(p.opening_stock) > 0 && !(await exists("stock_movements", p.id))) {
         const response = await adaptive(
           "stock_movements",
@@ -269,8 +409,7 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       return synced({ id: p.id });
     }
     case "product_update":
-      await guardBarcode(item.payload.id, item.payload.fields.barcode);
-      await update("products", item.payload.id, item.payload.fields);
+      await update("products", item.payload.id, await productFields(item.payload.id, item.payload.fields));
       return synced();
     case "category_create": {
       const p = item.payload;
@@ -303,7 +442,7 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       if (response.error && !isMissingFunction(response)) {
         throw failure(response);
       }
-      const id = response.error ? await openShiftLegacy(p) : asFields(response.data).shift_id;
+      const id = response.error ? await openShiftLegacy(p) : (shiftAnswer(accepted(response.data)) ?? p.id);
       return synced({ shift_id: id }, mapping(p.id, id));
     }
     case "shift_close": {
@@ -317,11 +456,12 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
           throw failure(response);
         }
         await closeShiftLegacy(p, item.effects[0]?.set ?? {});
+        return synced({});
       }
-      return synced(asFields(response.data));
+      return synced(rpcBody(accepted(response.data)));
     }
     case "sale_complete": {
-      const result = await completeSale(item.id, item.payload);
+      const result = await completeSale(item.id, item.payload, item.actor_id, item.attempts > 1);
       return synced(result, mapping(item.payload.id, result.sale_id));
     }
     case "sale_refund": {
@@ -358,20 +498,23 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       return synced();
     case "supplier_payment": {
       const p = item.payload;
-      const result = asFields(await firstKnown([
+      const result = rpcBody(await firstKnown([
         ["record_supplier_payment", { p_supplier_id: p.supplier_id, p_amount: p.amount, p_payment_method: p.payment_method, p_note: p.note }, false],
       ]));
       return synced(result, mapping(item.id, result.payment_id));
     }
     case "purchase_complete": {
       const p = item.payload;
-      const result = asFields(await firstKnown([
+      const result = rpcBody(await firstKnown([
         ["complete_purchase", { p_supplier_id: p.supplier_id, p_paid_amount: p.paid_amount, p_payment_method: p.payment_method, p_items: p.items }, false],
       ]));
       return synced(result, mapping(item.id, result.purchase_id));
     }
   }
 }
+
+/** Operations that may reach a function without deduplication. */
+export const UNKEYED_KINDS: ReadonlySet<SyncItem["kind"]> = new Set(["sale_complete", "sale_refund", "customer_payment", "stock_adjust"]);
 
 /** Sends one queued operation to the database. */
 export async function sendOperation(item: SyncItem, ids: MirrorMeta["ids"], full = false): Promise<Sent> {
@@ -380,6 +523,11 @@ export async function sendOperation(item: SyncItem, ids: MirrorMeta["ids"], full
   } catch (error) {
     if (error instanceof Stop) {
       return { outcome: error.outcome };
+    }
+    const thrown = { data: null, error: { message: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }, status: -1 };
+    if (isTransient(thrown)) {
+      const keyed = full || !(UNKEYED_KINDS.has(item.kind) || item.kind === "purchase_complete" || item.kind === "supplier_payment");
+      return { outcome: failure(thrown, keyed).outcome };
     }
     console.error("sync failed", item.kind, error);
     return { outcome: { status: "failed", error: FAILED } };

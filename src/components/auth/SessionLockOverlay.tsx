@@ -5,7 +5,9 @@ import { Lock } from "lucide-react";
 
 import { Icon } from "@/components/ui/Icon";
 
+import { hasUnlock, unlockOffline } from "@/lib/auth/offline-unlock";
 import { signIn } from "@/lib/auth/pos-auth";
+import { isOnline } from "@/lib/offline/connectivity";
 import {
   loadSessionLockMinutes,
   SESSION_LOCK_EVENT,
@@ -22,7 +24,13 @@ function subscribeLockMinutes(onStoreChange: () => void) {
   };
 }
 
-export function SessionLockOverlay({ username }: { username: string }) {
+const UNLOCK_ERRORS = {
+  wrong: "كلمة المرور غير صحيحة.",
+  blocked: "محاولات كثيرة. انتظر دقيقة ثم أعد المحاولة.",
+  unavailable: "فتح القفل دون إنترنت غير مهيأ بعد. اتصل بالإنترنت وأدخل كلمة المرور.",
+};
+
+export function SessionLockOverlay({ userId, username }: { userId: string; username: string }) {
   const minutes = useSyncExternalStore(
     subscribeLockMinutes,
     loadSessionLockMinutes,
@@ -33,27 +41,42 @@ export function SessionLockOverlay({ username }: { username: string }) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
+  if (locked && minutes <= 0) {
+    setLocked(false);
+  }
+
   useEffect(() => {
     if (minutes <= 0) {
-      setLocked(false);
       return;
     }
 
-    let timer = window.setTimeout(() => setLocked(true), minutes * 60_000);
+    let active = true;
+    async function lock() {
+      // A lock nobody can open offline would stop the store.
+      if (isOnline() || (await hasUnlock(userId))) {
+        if (active) {
+          setLocked(true);
+        }
+      } else if (active) {
+        bump();
+      }
+    }
+    let timer = window.setTimeout(() => void lock(), minutes * 60_000);
 
     function bump() {
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => setLocked(true), minutes * 60_000);
+      timer = window.setTimeout(() => void lock(), minutes * 60_000);
     }
 
     window.addEventListener("pointerdown", bump);
     window.addEventListener("keydown", bump);
     return () => {
+      active = false;
       window.clearTimeout(timer);
       window.removeEventListener("pointerdown", bump);
       window.removeEventListener("keydown", bump);
     };
-  }, [minutes]);
+  }, [minutes, userId]);
 
   async function unlock(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -61,19 +84,35 @@ export function SessionLockOverlay({ username }: { username: string }) {
       return;
     }
 
-    setPending(true);
-    setError(null);
-    const result = await signIn(username, password);
-    setPending(false);
-
-    if (!result.ok) {
-      setError(result.error);
+    if (!password) {
+      setError("أدخل كلمة المرور.");
       return;
     }
 
-    setPassword("");
-    setLocked(false);
-    void hydrateWithin(result.user).then(() => emitSyncEvent("all"));
+    setPending(true);
+    setError(null);
+    try {
+      const result = isOnline() ? await signIn(username, password) : null;
+      if (result?.ok) {
+        void hydrateWithin(result.user).then(() => emitSyncEvent("all"));
+      } else if (result && !result.unreachable) {
+        setError(result.error);
+        return;
+      } else {
+        const outcome = await unlockOffline(userId, password);
+        if (outcome !== "ok") {
+          setError(UNLOCK_ERRORS[outcome]);
+          return;
+        }
+      }
+      setPassword("");
+      setLocked(false);
+    } catch (cause) {
+      console.warn("unlock failed", cause instanceof Error ? cause.name : "unknown");
+      setError("تعذر التحقق من كلمة المرور. أعد المحاولة.");
+    } finally {
+      setPending(false);
+    }
   }
 
   if (!locked) {

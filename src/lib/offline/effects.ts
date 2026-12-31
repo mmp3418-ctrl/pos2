@@ -1,4 +1,4 @@
-import { decimal, fixed } from "@/lib/offline/amounts";
+import { decimal, fixed, isDecimal } from "@/lib/offline/amounts";
 import type { MirroredTable, Row, Tables } from "@/lib/offline/tables";
 
 /** One local change. Deltas are kept apart from values so they can be reapplied to fresh data. */
@@ -36,6 +36,12 @@ export function applyEffect(tables: Tables, effect: Effect): void {
   }
 }
 
+const sameValue = (a: unknown, b: unknown) =>
+  (a ?? null) === (b ?? null) ||
+  (isDecimal(a) && isDecimal(b) && fixed(a) === fixed(b)) ||
+  (typeof a === "object" && a !== null && JSON.stringify(a) === JSON.stringify(b));
+
+/** Undoes a change. Values that a later change replaced are left alone. */
 export function revertEffect(tables: Tables, effect: Effect): void {
   const table = tables[effect.table];
   if (effect.insert) {
@@ -48,7 +54,8 @@ export function revertEffect(tables: Tables, effect: Effect): void {
   }
   const row = table.get(effect.id);
   if (row) {
-    table.set(effect.id, shift({ ...row, ...effect.previous }, effect.add ?? {}, -1));
+    const restored = Object.entries(effect.previous ?? {}).filter(([key]) => !effect.set || !(key in effect.set) || sameValue(row[key], effect.set[key]));
+    table.set(effect.id, shift({ ...row, ...Object.fromEntries(restored) }, effect.add ?? {}, -1));
   }
 }
 

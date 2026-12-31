@@ -3,14 +3,13 @@
 import { InstantModule } from "@/components/layout/InstantModule";
 import { PurchasesWorkspace } from "@/components/purchases/PurchasesWorkspace";
 import { loadPurchasesModule } from "@/lib/data/purchases";
-import { createClient } from "@/lib/supabase/client";
 
 export function PurchasesInstantPage() {
   return (
     <InstantModule
       cacheKey="purchases"
       title="المشتريات"
-      load={() => loadPurchasesModule(createClient())}
+      load={(db) => loadPurchasesModule(db)}
     >
       {(catalog) => (
         <PurchasesWorkspace

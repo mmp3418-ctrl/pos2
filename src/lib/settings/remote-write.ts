@@ -1,8 +1,10 @@
 import { CANONICAL_SETTINGS_ID } from "@/lib/settings/canonical-row";
 import { readSetting, settingsColumn, settingsSnapshot, toSettingsColumns, type SettingsPatch } from "@/lib/settings/columns";
 import {
+  PROTECTED_SETTINGS,
   fullSettingsPayload,
   guardSettingsPatch,
+  isBlankSetting,
   isManagedSettingsRow,
   sameSetting,
   toSettingsPayload,
@@ -46,7 +48,15 @@ export async function writeRemoteSettings(
   const before = await remote.read();
   if (!before) {
     const patch = guardSettingsPatch(changes, options.saved ?? {});
-    const outcome = await remote.sync({ ...toSettingsPayload(patch), id: CANONICAL_SETTINGS_ID });
+    // Identity saved on this device travels along, so a function that resets omitted fields keeps it.
+    const saved = Object.fromEntries(
+      PROTECTED_SETTINGS.filter((key) => !isBlankSetting(key, options.saved?.[key])).map((key) => [key, options.saved?.[key]]),
+    );
+    const outcome = await remote.sync({
+      ...toSettingsPayload({ ...saved, ...patch }),
+      ...(options.completed ? { setup_completed: true } : {}),
+      id: CANONICAL_SETTINGS_ID,
+    });
     if (!outcome.ok) {
       throw new Error(outcome.error);
     }

@@ -57,10 +57,14 @@ export function PurchasesWorkspace({
   const [pending, setPending] = useState(false);
 
   const refresh = useCallback(async () => {
-    const catalog = await loadPurchasesModule(createClient());
-    setLiveSuppliers(catalog.suppliers);
-    setLivePurchases(catalog.purchases);
-    setLiveProducts(catalog.products);
+    try {
+      const catalog = await loadPurchasesModule(createClient());
+      setLiveSuppliers(catalog.suppliers);
+      setLivePurchases(catalog.purchases);
+      setLiveProducts(catalog.products);
+    } catch (cause) {
+      console.warn("refreshing purchases failed", cause);
+    }
   }, []);
 
   useDomainSync(["purchases", "suppliers", "products", "settings"], refresh);

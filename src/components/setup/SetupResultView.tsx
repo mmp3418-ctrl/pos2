@@ -14,6 +14,7 @@ import {
   hasPendingLogo,
   type DualWriteResult,
 } from "@/lib/dual-write-settings";
+import { ensureOnline, isOnline } from "@/lib/offline/connectivity";
 import { hydrateWithin } from "@/lib/sync/hydrate";
 
 export function SetupResultView({
@@ -31,6 +32,7 @@ export function SetupResultView({
 
   const retry = useCallback(async () => {
     setRetrying(true);
+    await ensureOnline();
     const next = await flushPendingSettings();
     setRetrying(false);
     setResult(next ?? { status: "both" });
@@ -58,7 +60,7 @@ export function SetupResultView({
   async function enter() {
     setEntering(true);
     const user = readPosSession()?.user;
-    if (user && navigator.onLine) {
+    if (user && isOnline()) {
       await hydrateWithin(user);
     }
     window.location.replace("/");

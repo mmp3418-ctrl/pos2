@@ -159,6 +159,48 @@ function moveStock(
   });
 }
 
+const CODE_KEYS = ["barcode", "sku"] as const;
+const AMOUNT_KEYS = new Set(["cost_price", "sale_price", "wholesale_price", "min_stock_alert"]);
+
+/**
+ * Product fields as they are stored. An update keeps only what differs from
+ * `current`, so it cannot undo changes another device made to other fields.
+ */
+export function normalizeProductFields(fields: Fields, current?: Row): Fields {
+  const next: Fields = { ...fields };
+  if (typeof next.name === "string") {
+    next.name = next.name.trim();
+  }
+  for (const key of CODE_KEYS) {
+    if (next[key] !== undefined) {
+      next[key] = normalizeBarcodeInput(text(next[key])) || null;
+    }
+  }
+  if ("category_id" in next) {
+    next.category_id = next.category_id || null;
+  }
+  if (!current) {
+    return next;
+  }
+  const unchanged = (key: string, value: unknown) => {
+    if (value === undefined) {
+      return true;
+    }
+    if (!(key in current)) {
+      return false;
+    }
+    if (AMOUNT_KEYS.has(key)) {
+      return isDecimal(value) && fixed(value) === fixed(current[key]);
+    }
+    if ((CODE_KEYS as readonly string[]).includes(key)) {
+      return (normalizeBarcodeInput(text(current[key])) || null) === value;
+    }
+    const plain = (v: unknown) => (typeof v === "string" ? v.trim() || null : (v ?? null));
+    return plain(value) === plain(current[key]);
+  };
+  return Object.fromEntries(Object.entries(next).filter(([key, value]) => !unchanged(key, value)));
+}
+
 function checkProduct(log: EffectLog, id: string, fields: Fields): void {
   if ("name" in fields && !text(fields.name)) {
     reject("أدخل اسم المنتج.");
@@ -542,7 +584,7 @@ export function planOperation(tables: Tables, operation: Operation, ctx: PlanCon
         min_stock_alert: decimal(0),
         is_active: true,
         allow_backorder: false,
-        ...p.fields,
+        ...normalizeProductFields(p.fields),
         id: p.id,
         client_sync_id: p.id,
         stock_qty: decimal(stock),
@@ -560,7 +602,7 @@ export function planOperation(tables: Tables, operation: Operation, ctx: PlanCon
       requireAdmin(actor, ADMIN_PRODUCTS);
       const product = need(log, "products", p.id, "الصنف غير موجود.");
       checkProduct(log, p.id, p.fields);
-      log.update("products", p.id, p.fields);
+      log.update("products", p.id, normalizeProductFields(p.fields));
       refs.push(p.id, p.fields.category_id);
       label = `تعديل منتج: ${text(p.fields.name) || text(product.name)}`;
       break;

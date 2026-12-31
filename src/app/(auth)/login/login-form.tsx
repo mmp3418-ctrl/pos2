@@ -8,8 +8,8 @@ import { signIn, signOut } from "@/lib/auth/pos-auth";
 import { restorePosSession } from "@/lib/auth/pos-session";
 import { homePathFor, normalizeUsername, type PosUser } from "@/lib/auth/pos-user";
 import { loadLiveProfile } from "@/lib/data/session";
-import { loadStoreSettings, type LiveStoreSettings } from "@/lib/data/settings";
-import { readOfflineStoreSettings } from "@/lib/offline-db";
+import { loadSavedSettings, loadStoreSettings } from "@/lib/data/settings";
+import { isOnline } from "@/lib/offline/connectivity";
 import { enabledRoutesOf } from "@/lib/settings/enabled-routes";
 import { checkStoreConfigured } from "@/lib/setup/guard";
 import { SETUP_PATH } from "@/lib/setup/state";
@@ -17,7 +17,7 @@ import { createClient } from "@/lib/supabase/client";
 import { hydrateWithin } from "@/lib/sync/hydrate";
 
 async function enterApp(user: PosUser) {
-  const settings = (navigator.onLine ? await hydrateWithin(user) : null) ?? (await loadStoreSettings(createClient()));
+  const settings = (isOnline() ? await hydrateWithin(user) : null) ?? (await loadStoreSettings(createClient()));
   window.location.replace(homePathFor(user, settings.enabled_routes));
 }
 
@@ -35,6 +35,18 @@ export function LoginForm({ isConfigured }: { isConfigured: boolean }) {
     }
     let cancelled = false;
     void (async () => {
+      const enterSaved = async (user: PosUser) => {
+        const cached = await loadSavedSettings();
+        window.location.replace(homePathFor(user, enabledRoutesOf(cached?.enabled_routes)));
+      };
+      const stored = await restorePosSession();
+      if (cancelled || submitting.current) {
+        return;
+      }
+      if (stored?.user.is_active && !isOnline()) {
+        await enterSaved(stored.user);
+        return;
+      }
       const { configured, remote } = await checkStoreConfigured();
       if (cancelled || submitting.current) {
         return;
@@ -43,23 +55,19 @@ export function LoginForm({ isConfigured }: { isConfigured: boolean }) {
         window.location.replace(SETUP_PATH);
         return;
       }
-      const stored = await restorePosSession();
-      if (!stored || cancelled || submitting.current) {
+      if (!stored) {
         return;
       }
-      const user = remote ? await loadLiveProfile(createClient(), stored.user.id) : stored.user;
+      const user = (remote ? await loadLiveProfile(createClient(), stored.user.id) : null) ?? stored.user;
       if (cancelled || submitting.current) {
         return;
       }
-      if (user?.is_active) {
-        if (remote) {
-          await enterApp(user);
-        } else {
-          const cached = await readOfflineStoreSettings<LiveStoreSettings>();
-          window.location.replace(homePathFor(user, enabledRoutesOf(cached?.enabled_routes)));
-        }
-      } else {
+      if (!user.is_active) {
         await signOut();
+      } else if (remote && isOnline()) {
+        await enterApp(user);
+      } else {
+        await enterSaved(user);
       }
     })().catch((cause) => console.warn("restoring session failed", cause));
     return () => {

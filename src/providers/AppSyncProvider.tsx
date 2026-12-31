@@ -10,7 +10,6 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useRouter } from "next/navigation";
 
 import { signOutAndLeave } from "@/lib/auth/pos-auth";
 import { readPosSession } from "@/lib/auth/pos-session";
@@ -46,15 +45,15 @@ import {
   saveStoreAndAdminDualWrite,
   type DualWriteResult,
 } from "@/lib/dual-write-settings";
-import { loadLiveShift, type LiveShift } from "@/lib/data/shifts";
-import { isBrowserOffline } from "@/lib/offline/connectivity";
-import { DASHBOARD_ROUTES } from "@/lib/navigation/routes";
+import { readLiveShift, type LiveShift } from "@/lib/data/shifts";
+import { isOnline, subscribeConnectivity } from "@/lib/offline/connectivity";
 import { forgetSettingsRow } from "@/lib/offline/reader";
 import { deadline } from "@/lib/offline/remote";
 import { createClient, createSyncClient } from "@/lib/supabase/client";
-import { domainsOverlap, emitSyncEvent, subscribeSync } from "@/lib/sync/bus";
+import { domainsOverlap, emitSyncEvent, subscribeLateRefresh, subscribeSync } from "@/lib/sync/bus";
 import { tableToDomains, type SyncDomain } from "@/lib/sync/domains";
 import { pullModules } from "@/lib/sync/hydrate";
+import { serialRefresh } from "@/lib/sync/serial";
 
 type AppSyncContextValue = {
   storeSettings: LiveStoreSettings;
@@ -71,7 +70,8 @@ const AppSyncContext = createContext<AppSyncContextValue | null>(null);
 const REALTIME_GROUPS: ReadonlyArray<readonly string[]> = [
   ["store_settings", "products", "sales"],
   ["categories", "customers", "shifts", "expenses"],
-  ["profiles", "suppliers", "purchases", "payments"],
+  ["suppliers", "purchases", "payments"],
+  ["profiles"],
   ["sale_items"],
   ["stock_movements"],
   ["pos_users"],
@@ -93,7 +93,6 @@ export function AppSyncProvider({
   initialShift,
   children,
 }: AppSyncProviderProps) {
-  const router = useRouter();
   const [storeSettings, setStoreSettings] = useState(() =>
     withSettingsDefaults(initialStoreSettings),
   );
@@ -128,7 +127,7 @@ export function AppSyncProvider({
   );
 
   const flushSettings = useCallback(() => {
-    if (navigator.onLine) {
+    if (isOnline()) {
       flushPendingSettings().catch((cause) => console.warn("settings sync failed", cause));
     }
   }, []);
@@ -138,11 +137,11 @@ export function AppSyncProvider({
       return;
     }
     flushSettings();
-    window.addEventListener("online", flushSettings);
+    const stopWatching = subscribeConnectivity(flushSettings);
     window.addEventListener("focus", flushSettings);
     const timer = window.setInterval(flushSettings, DUAL_WRITE_RETRY_MS);
     return () => {
-      window.removeEventListener("online", flushSettings);
+      stopWatching();
       window.removeEventListener("focus", flushSettings);
       window.clearInterval(timer);
     };
@@ -182,27 +181,34 @@ export function AppSyncProvider({
     }
   }, [activeShift, profile, storeSettings]);
 
-  useEffect(() => {
-    for (const href of DASHBOARD_ROUTES) {
-      router.prefetch(href, { kind: "full" });
+  const loadSavedShell = useCallback(async () => {
+    if (!profile.id) {
+      return;
     }
-  }, [router]);
+    const { code, locale } = currencyRef.current;
+    const [saved, shift] = await Promise.all([
+      loadSavedSettings(),
+      readLiveShift(createClient(), profile.id, code, locale, { localOnly: true }),
+    ]);
+    setStoreSettings((current) => {
+      if (!current.store_name || current.uninitialized) {
+        return saved ?? current;
+      }
+      const edits = localSettingsOverlay(current, readLocalSettings());
+      return Object.keys(edits).length > 0 ? withSettingsDefaults({ ...current, ...edits }) : current;
+    });
+    if (shift !== undefined) {
+      setActiveShift(shift);
+    }
+  }, [profile.id]);
 
-  const refreshShell = useCallback(async () => {
+  const loadShell = useCallback(async () => {
     if (!profile.id) {
       return;
     }
     try {
-      if (isBrowserOffline()) {
-        const saved = await loadSavedSettings();
-        setStoreSettings((current) => {
-          if (!current.store_name || current.uninitialized) {
-            return saved ?? current;
-          }
-          const edits = localSettingsOverlay(current, readLocalSettings());
-          return Object.keys(edits).length > 0 ? withSettingsDefaults({ ...current, ...edits }) : current;
-        });
-        setActiveShift(await loadLiveShift(createClient(), profile.id, currencyRef.current.code, currencyRef.current.locale));
+      await loadSavedShell();
+      if (!isOnline()) {
         return;
       }
       const [next, fresh] = await Promise.all([
@@ -210,6 +216,10 @@ export function AppSyncProvider({
         pullStoreSettings(),
       ]);
 
+      if (!isOnline()) {
+        await loadSavedShell();
+        return;
+      }
       if (!next.profile) {
         return;
       }
@@ -219,7 +229,9 @@ export function AppSyncProvider({
       }
 
       setProfile(next.profile);
-      setActiveShift(next.activeShift);
+      if (next.shiftKnown) {
+        setActiveShift(next.activeShift);
+      }
       setStoreSettings((current) => preferSavedSettings(current, fresh ?? next.storeSettings));
       if (fresh) {
         writeModuleCache("settings", fresh);
@@ -227,7 +239,13 @@ export function AppSyncProvider({
     } catch (cause) {
       console.warn("refreshing store state failed", cause);
     }
-  }, [profile.id]);
+  }, [loadSavedShell, profile.id]);
+
+  const refreshShell = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    refreshShell.current = serialRefresh(loadShell);
+  }, [loadShell]);
 
   const scheduleShellRefresh = useCallback(() => {
     if (refreshTimer.current) {
@@ -235,24 +253,31 @@ export function AppSyncProvider({
     }
 
     refreshTimer.current = window.setTimeout(() => {
-      void refreshShell();
+      void refreshShell.current();
     }, 250);
-  }, [refreshShell]);
+  }, []);
 
   useEffect(() => {
     // The initial values can come from a cache written before this page opened.
     scheduleShellRefresh();
-    return subscribeSync((domains) => {
+    const stopLate = subscribeLateRefresh(scheduleShellRefresh);
+    const stop = subscribeSync((domains) => {
       if (
         domainsOverlap(
           ["settings", "profiles", "shifts", "expenses", "sales", "all"],
           domains,
         )
       ) {
+        // Changes made on this device show at once, even during a slow refresh.
+        loadSavedShell().catch((cause: unknown) => console.warn("reading saved store state failed", cause));
         scheduleShellRefresh();
       }
     });
-  }, [scheduleShellRefresh]);
+    return () => {
+      stop();
+      stopLate();
+    };
+  }, [loadSavedShell, scheduleShellRefresh]);
 
   useEffect(() => {
     if (!profile.id) {
@@ -308,6 +333,18 @@ export function AppSyncProvider({
 
     let generation = 0;
 
+    // Changes made while a channel was down are never delivered.
+    function onSubscribed(seen: { lost: boolean }, status: string) {
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        seen.lost = true;
+      } else if (status === "SUBSCRIBED" && seen.lost) {
+        seen.lost = false;
+        forgetSettingsRow();
+        pendingDomains.add("all");
+        queueRealtime("");
+      }
+    }
+
     function attachChannels() {
       const stamp = Date.now();
       const mine = ++generation;
@@ -325,6 +362,7 @@ export function AppSyncProvider({
             attachTableChannels(stamp);
             return;
           }
+          const seen = { lost: false };
           channels = [
             supabase
               .channel(`app-sync-signals-${stamp}`)
@@ -333,6 +371,7 @@ export function AppSyncProvider({
                 queueRealtime(typeof table === "string" ? table : "");
               })
               .subscribe((status) => {
+                onSubscribed(seen, status);
                 if (status === "SUBSCRIBED") {
                   flushSettings();
                 }
@@ -353,7 +392,9 @@ export function AppSyncProvider({
             },
           );
         }
+        const seen = { lost: false };
         return channel.subscribe((status) => {
+          onSubscribed(seen, status);
           if (status === "SUBSCRIBED" && index === 0) {
             flushSettings();
           }
@@ -369,41 +410,52 @@ export function AppSyncProvider({
       channels = [];
     }
 
-    attachChannels();
+    let connected = isOnline();
+    if (connected) {
+      attachChannels();
+    }
 
     function resync() {
       lastResync = Date.now();
       emitSyncEvent("all");
     }
 
-    function reattach() {
+    function onConnectivity() {
+      const now = isOnline();
+      if (now === connected) {
+        return;
+      }
+      connected = now;
       detachChannels();
-      attachChannels();
-      resync();
+      if (now) {
+        forgetSettingsRow();
+        attachChannels();
+        resync();
+      }
     }
 
     function onVisibility() {
       // Returning to a tab fires both events.
-      if (document.visibilityState === "visible" && navigator.onLine && Date.now() - lastResync > RESYNC_GAP_MS) {
+      if (document.visibilityState === "visible" && isOnline() && Date.now() - lastResync > RESYNC_GAP_MS) {
         resync();
       }
     }
 
     // Covers databases that do not publish pos_users.
     const usersTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible" && navigator.onLine) {
+      if (document.visibilityState === "visible" && isOnline()) {
         emitSyncEvent("profiles");
       }
     }, USERS_POLL_MS);
 
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("online", reattach);
+    const stopWatching = subscribeConnectivity(onConnectivity);
     window.addEventListener("focus", onVisibility);
 
     return () => {
       stopPulling();
       document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("online", reattach);
+      stopWatching();
       window.removeEventListener("focus", onVisibility);
       window.clearInterval(usersTimer);
       for (const timer of [refreshTimer.current, realtimeTimer, pullTimer]) {
@@ -451,13 +503,24 @@ export function useDomainSync(
 
   useEffect(() => {
     const watched = domainKey.split("|") as SyncDomain[];
+    let active = true;
+    const refetch = serialRefresh(
+      () => (active ? refetchRef.current() : undefined),
+      (cause) => console.warn("refreshing page data failed", cause),
+    );
 
-    void refetchRef.current();
+    void refetch();
 
-    return subscribeSync((incoming) => {
+    const stop = subscribeSync((incoming) => {
       if (domainsOverlap(watched, incoming)) {
-        void refetchRef.current();
+        void refetch();
       }
     });
+    const stopLate = subscribeLateRefresh(() => void refetch());
+    return () => {
+      active = false;
+      stop();
+      stopLate();
+    };
   }, [domainKey]);
 }

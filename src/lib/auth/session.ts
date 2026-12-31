@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 
-import { POS_SESSION_COOKIE, decodePosSession, homePathFor, type PosUser } from "@/lib/auth/pos-user";
+import { POS_SESSION_COOKIE, decodePosSession, homePathFor, judgeSession, type PosUser } from "@/lib/auth/pos-user";
 import { listPosUsers } from "@/lib/data/pos-users";
 import { loadStoreSettings } from "@/lib/data/settings";
 import { createClient } from "@/lib/supabase/server";
@@ -28,11 +28,17 @@ export async function getAuthenticatedProfile(): Promise<PosUser | null> {
     return null;
   }
 
-  const result = await listPosUsers(await createClient());
-  if (!result.ok) {
+  try {
+    const result = await listPosUsers(await createClient());
+    if (!result.ok) {
+      return session.user;
+    }
+    const verdict = judgeSession(result.users, session.user.id);
+    return verdict.status === "active" ? verdict.user : verdict.status === "revoked" ? null : session.user;
+  } catch (cause) {
+    console.warn("session check unavailable", cause instanceof Error ? cause.name : "unknown");
     return session.user;
   }
-  return result.users.find((user) => user.id === session.user.id) ?? null;
 }
 
 export async function requireRole(allowed: UserRole[]): Promise<PosUser> {

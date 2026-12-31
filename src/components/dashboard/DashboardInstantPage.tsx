@@ -3,7 +3,6 @@
 import { DashboardWorkspace } from "@/components/dashboard/DashboardWorkspace";
 import { InstantModule } from "@/components/layout/InstantModule";
 import { loadStoreKpis, type StoreKpis } from "@/lib/data/reports";
-import { createClient } from "@/lib/supabase/client";
 
 const EMPTY_KPIS: StoreKpis = {
   sales_count: 0,
@@ -33,7 +32,7 @@ export function DashboardInstantPage({
     <InstantModule
       cacheKey={title === "التقارير" ? "reports" : "dashboard"}
       title={title}
-      load={() => loadStoreKpis(createClient())}
+      load={(db) => loadStoreKpis(db)}
     >
       {(kpis) => (
         <DashboardWorkspace initialKpis={kpis ?? EMPTY_KPIS} title={title} description="" />

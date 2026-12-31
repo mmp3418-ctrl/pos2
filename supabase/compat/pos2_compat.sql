@@ -9,7 +9,7 @@
 --   * adds the columns and tables the app reads, keeping existing rows and columns;
 --   * issues session tokens from authenticate_pos_user (sent as x-pos-session);
 --   * makes every table read-only for clients and routes writes through
---     sync_operation, upsert_shift_sync and complete_sale_instant, which apply
+--     sync_operation, upsert_shift_sync and create_sale_atomic, which apply
 --     each key once inside one transaction;
 --   * publishes change signals (table names only) for Realtime.
 -- Money and quantities use three decimals, rounded half away from zero per line.
@@ -665,12 +665,14 @@ DECLARE
   v_fn record;
 BEGIN
   FOR v_fn IN
-    SELECT p.oid::regprocedure AS signature, p.proname FROM pg_proc p
+    SELECT p.oid::regprocedure AS signature, p.proname, p.proargnames AS args FROM pg_proc p
     WHERE p.pronamespace = 'public'::regnamespace
       AND p.proname IN ('authenticate_pos_user', 'create_pos_user', 'list_pos_users', 'update_pos_user', 'has_pos_users',
-                        'upsert_store_settings_sync')
+                        'upsert_store_settings_sync', 'upsert_shift_sync', 'create_sale_atomic')
   LOOP
     IF obj_description(v_fn.signature::oid, 'pg_proc') = 'pos2_compat'
+       -- Installed by an earlier run of this file, before it was marked.
+       OR (v_fn.proname = 'upsert_shift_sync' AND 'p_occurred_at' = ANY (COALESCE(v_fn.args, '{}')))
        OR (v_fn.proname = 'upsert_store_settings_sync' AND to_regprocedure('pos_private.patch_settings(jsonb)') IS NOT NULL)
        OR EXISTS (SELECT 1 FROM pg_proc q WHERE q.pronamespace = 'pos_private'::regnamespace AND q.proname = v_fn.proname) THEN
       EXECUTE format('DROP FUNCTION %s', v_fn.signature);
@@ -689,7 +691,7 @@ RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
   SELECT jsonb_object_agg(k, CASE
     WHEN p_role = 'admin' THEN true
     WHEN jsonb_typeof(p_value -> k) = 'boolean' THEN (p_value ->> k)::boolean
-    WHEN jsonb_typeof(p_value) = 'array' THEN p_value ? k
+    WHEN jsonb_typeof(p_value) = 'array' AND p_value <> '[]'::jsonb THEN p_value ? k
     ELSE k <> 'settings' END)
   FROM unnest(ARRAY['pos', 'products', 'sales', 'customers', 'expenses', 'settings']) k;
 $$;
@@ -938,7 +940,8 @@ BEGIN
   FOR v_key, v_alias IN SELECT * FROM (VALUES
     ('store_name', 'name'), ('business_activity', 'activity_type'), ('business_activity', 'business_category'),
     ('currency_code', 'currency'), ('default_discount_type', 'default_discount_mode'),
-    ('session_lock_minutes', 'auto_lock_minutes'), ('show_sku_on_receipt', 'show_barcode_on_receipt')
+    ('session_lock_minutes', 'auto_lock_minutes'), ('show_sku_on_receipt', 'show_barcode_on_receipt'),
+    ('theme_palette', 'theme_key'), ('theme_accent', 'accent_hex')
   ) AS t(k, a) LOOP
     IF p_payload ? v_alias AND (NOT v_input ? v_key
        OR (v_key IN ('store_name', 'business_activity', 'currency_code')
@@ -953,6 +956,13 @@ BEGIN
     END IF;
   END LOOP;
 
+  IF p_payload ? 'rounding_mode' AND NOT v_input ? 'rounding_rule' THEN
+    v_input := v_input || jsonb_build_object('rounding_rule', CASE
+      WHEN p_payload ->> 'rounding_mode' IN ('nearest_0_5', 'nearest_0.5', '0.5', 'half') THEN 'nearest_0_5'
+      WHEN p_payload ->> 'rounding_mode' IN ('nearest_1', '1', 'nearest', 'whole') THEN 'nearest_1'
+      WHEN p_payload ->> 'rounding_mode' IN ('none', 'off') THEN 'none' END);
+  END IF;
+
   SELECT COALESCE(jsonb_object_agg(key, CASE WHEN jsonb_typeof(value) = 'string' AND btrim(value #>> '{}') = ''
                                              THEN 'null'::jsonb ELSE value END), '{}'::jsonb)
   INTO v_values FROM jsonb_each(v_input)
@@ -962,6 +972,12 @@ BEGIN
     'low_stock_threshold', 'low_stock_alert_enabled', 'barcode_prefix', 'session_lock_minutes', 'enabled_routes',
     'hardware_config', 'theme_palette', 'theme_accent', 'color_mode', 'business_activity', 'rounding_rule',
     'receipt_copies', 'show_sku_on_receipt']);
+
+  -- Settings that always hold a value keep it when the payload leaves them empty.
+  SELECT COALESCE(jsonb_object_agg(key, value), '{}'::jsonb) INTO v_values FROM jsonb_each(v_values)
+  WHERE value <> 'null'::jsonb
+     OR key IN ('store_name', 'business_activity', 'phone', 'address', 'currency_code', 'logo_url',
+                'receipt_header', 'receipt_footer', 'invoice_header', 'invoice_footer');
 
   -- Saved identity values are never replaced by empty or placeholder ones.
   FOREACH v_key IN ARRAY ARRAY['store_name', 'business_activity', 'phone', 'address', 'currency_code'] LOOP
@@ -1148,7 +1164,7 @@ CREATE OR REPLACE FUNCTION pos_private.code(p_value text)
 RETURNS text LANGUAGE sql IMMUTABLE AS $$
   SELECT NULLIF(upper(regexp_replace(
     translate(COALESCE(p_value, ''), '٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'),
-    '[[:space:][:cntrl:]]', '', 'g')), '');
+    '[[:space:][:cntrl:]' || U&'\00A0\200B-\200F\202A-\202E\2060\2066-\2069\FEFF' || ']', '', 'g')), '');
 $$;
 
 CREATE OR REPLACE FUNCTION pos_private.doc_number(p_prefix text, p_seq regclass)
@@ -1267,6 +1283,8 @@ BEGIN
     'closing_cash', v_shift.closing_cash, 'difference', v_shift.difference, 'sales_total', v_shift.sales_total);
 END;
 $$;
+
+COMMENT ON FUNCTION public.upsert_shift_sync(text, uuid, text, numeric, numeric, text, timestamptz) IS 'pos2_compat';
 
 CREATE OR REPLACE FUNCTION public.close_shift(p_shift_id uuid, p_closing_cash numeric, p_notes text DEFAULT NULL)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
@@ -1485,6 +1503,48 @@ RETURNS jsonb LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   SELECT pos_private.complete_sale(gen_random_uuid()::text, p_shift_id, p_customer_id, p_discount,
     COALESCE(p_paid_amount, 0), p_payment_method, p_items, NULL, NULL, false);
 $$;
+
+-- The whole sale in one object. Totals are recalculated here; a total sent by
+-- the client must match. Repeating idempotency_key returns the first sale.
+CREATE OR REPLACE FUNCTION public.create_sale_atomic(p_payload jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  v_key text;
+  v_result jsonb;
+  v_paid numeric;
+  v_at timestamptz;
+BEGIN
+  PERFORM pos_private.actor();
+  IF p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object' OR octet_length(p_payload::text) > 200000 THEN
+    RAISE EXCEPTION 'بيانات الفاتورة غير صالحة';
+  END IF;
+  v_key := COALESCE(NULLIF(btrim(p_payload ->> 'idempotency_key'), ''), NULLIF(btrim(p_payload ->> 'client_sync_id'), ''));
+  v_result := pos_private.claim(v_key, 'sale_complete');
+  IF v_result IS NOT NULL THEN
+    RETURN v_result || '{"ok": true, "duplicate": true}'::jsonb;
+  END IF;
+
+  IF NULLIF(btrim(p_payload ->> 'customer_id'), '') IS NOT NULL AND pos_private.to_uuid(p_payload ->> 'customer_id') IS NULL THEN
+    RAISE EXCEPTION 'العميل غير موجود أو غير نشط';
+  END IF;
+  v_paid := pos_private.num(COALESCE(p_payload ->> 'paid_amount', p_payload ->> 'total'), 'المبلغ المدفوع غير صالح');
+  IF p_payload ->> 'total' IS NOT NULL AND pos_private.num(p_payload ->> 'total', 'إجمالي الفاتورة غير صالح') <> v_paid THEN
+    RAISE EXCEPTION 'المبلغ المدفوع لا يطابق إجمالي الفاتورة';
+  END IF;
+  BEGIN
+    v_at := (p_payload ->> 'created_at')::timestamptz;
+  EXCEPTION WHEN data_exception THEN
+    v_at := NULL;
+  END;
+
+  RETURN pos_private.done(v_key, 'sale_complete', pos_private.complete_sale(
+    v_key, pos_private.to_uuid(p_payload ->> 'shift_id'), pos_private.to_uuid(p_payload ->> 'customer_id'),
+    pos_private.num(COALESCE(p_payload ->> 'discount', '0'), 'قيمة الخصم غير صالحة'), v_paid,
+    p_payload ->> 'payment_method', p_payload -> 'items', p_payload -> 'store_snapshot', v_at, true))
+    || '{"ok": true, "duplicate": false}'::jsonb;
+END;
+$$;
+COMMENT ON FUNCTION public.create_sale_atomic(jsonb) IS 'pos2_compat';
 
 -- -----------------------------------------------------------------------------
 -- Catalog
@@ -2103,7 +2163,7 @@ BEGIN
       'pos_actor', 'is_staff', 'is_admin', 'has_pos_users', 'authenticate_pos_user', 'list_pos_users',
       'create_pos_user', 'update_pos_user', 'end_pos_session', 'get_setup_status', 'get_public_store_branding',
       'upsert_store_settings_sync', 'freeze_document_snapshot', 'reset_system', 'upsert_shift_sync', 'close_shift',
-      'complete_sale_instant', 'complete_sale_instant_keyed', 'complete_sale', 'sync_operation', 'adjust_stock',
+      'create_sale_atomic', 'complete_sale_instant', 'complete_sale_instant_keyed', 'complete_sale', 'sync_operation', 'adjust_stock',
       'refund_sale', 'record_customer_payment', 'record_supplier_payment', 'complete_purchase',
       'create_pos_logo_ticket', 'pos_logo_ticket_valid')
   LOOP

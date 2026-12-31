@@ -1,8 +1,7 @@
 "use client";
 
 import { FormEvent, useState } from "react";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { AppLink as Link } from "@/components/layout/AppLink";
 import { Menu, Search, Settings2 } from "lucide-react";
 
 import { SignOutButton } from "@/components/layout/sign-out-button";
@@ -11,6 +10,7 @@ import { ColorModeMenu } from "@/components/theme/ColorModeSwitcher";
 import { Icon } from "@/components/ui/Icon";
 import { canAccessPath } from "@/lib/auth/pos-user";
 import type { DashboardSession } from "@/lib/auth/session";
+import { navigate } from "@/lib/navigation/client";
 import { useAppSync } from "@/providers/AppSyncProvider";
 
 type TopbarProps = {
@@ -19,7 +19,6 @@ type TopbarProps = {
 };
 
 export function Topbar({ session, onOpenMenu }: TopbarProps) {
-  const router = useRouter();
   const { profile } = useAppSync();
   const [query, setQuery] = useState("");
   const displayName =
@@ -32,8 +31,7 @@ export function Topbar({ session, onOpenMenu }: TopbarProps) {
     event.preventDefault();
     const value = query.trim();
     const href = value ? `/products?q=${encodeURIComponent(value)}` : "/products";
-    router.prefetch(href, { kind: "full" });
-    router.push(href);
+    navigate(href);
   }
 
   return (
@@ -66,7 +64,6 @@ export function Topbar({ session, onOpenMenu }: TopbarProps) {
         {canAccessPath(profile, "/settings") ? (
           <Link
             href="/settings"
-            prefetch={true}
             aria-label="الإعدادات"
             title="الإعدادات"
             className="btn-icon max-sm:hidden"

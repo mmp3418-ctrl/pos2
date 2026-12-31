@@ -1,11 +1,11 @@
 "use client";
 
-import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { AppLink as Link } from "@/components/layout/AppLink";
 import { Store, X } from "lucide-react";
 
 import { getNavItemsForRole, type NavItem } from "@/components/layout/nav-items";
 import { canAccessPath } from "@/lib/auth/pos-user";
+import { canonicalPath } from "@/lib/navigation/routes";
 import { Icon } from "@/components/ui/Icon";
 import { enabledRoutesOf, isPathEnabled } from "@/lib/settings/enabled-routes";
 import { cn } from "@/lib/utils";
@@ -15,6 +15,7 @@ import type { UserRole } from "@/types/database";
 
 type SidebarProps = {
   role: UserRole;
+  pathname: string;
   store: StoreBranding;
   isMobileOpen: boolean;
   onClose: () => void;
@@ -52,15 +53,15 @@ function NavLink({
   pathname: string;
   onClose: () => void;
 }) {
+  const current = canonicalPath(pathname);
   const isActive =
     item.href === "/"
-      ? pathname === "/"
-      : pathname === item.href || pathname.startsWith(`${item.href}/`);
+      ? current === "/"
+      : current === item.href || current.startsWith(`${item.href}/`);
 
   return (
     <Link
       href={item.href}
-      prefetch={true}
       onClick={onClose}
       className={cn(
         "group flex min-h-11 items-center gap-2.5 rounded-xl px-3 text-sm transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-zinc-900/15 lg:min-h-10",
@@ -82,8 +83,7 @@ function NavLink({
   );
 }
 
-export function Sidebar({ role, store, isMobileOpen, onClose, footer }: SidebarProps) {
-  const pathname = usePathname();
+export function Sidebar({ role, pathname, store, isMobileOpen, onClose, footer }: SidebarProps) {
   const { storeSettings, profile } = useAppSync();
   const liveStore = {
     store_name: storeSettings.store_name,

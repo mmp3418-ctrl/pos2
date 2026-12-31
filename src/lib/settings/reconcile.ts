@@ -87,6 +87,17 @@ export function changedSettings<T extends SettingsPatch>(
   return { changes: changes as Partial<T>, error: null };
 }
 
+/** Fresh settings for an open form. Fields edited since `loaded` keep the edit. */
+export function mergeSettingsForm<T extends SettingsPatch>(form: T, loaded: SettingsPatch, next: T): T {
+  const merged: SettingsPatch = { ...next };
+  for (const [key, value] of Object.entries(form)) {
+    if (key !== "updated_at" && key in loaded && !sameSetting(key, value, loaded[key])) {
+      merged[key] = value;
+    }
+  }
+  return merged as T;
+}
+
 /** Schemas installed by this app's migrations own their reset and sync functions. */
 export function isManagedSettingsRow(row: SettingsPatch): boolean {
   return "setup_recreate_admin" in row || row.setup_tracked === true;
@@ -317,7 +328,9 @@ export function reconcileSettings(row: SettingsPatch, copy: SettingsCopy, canRep
   const pending: SettingsPatch = canRepair ? { ...repair } : {};
   Object.assign(overlay, repair);
   for (const [key, value] of Object.entries(queued)) {
-    const superseded = cloudNewer && !cloudReset && settingsColumn(key, row) && !erasesSetting(key, readSetting(key, row), value);
+    // Setup is only ever completed, so a newer row cannot cancel that.
+    const completes = !managed && key === "setup_completed" && value === true && row.setup_completed !== true;
+    const superseded = !completes && cloudNewer && !cloudReset && settingsColumn(key, row) && !erasesSetting(key, readSetting(key, row), value);
     if (superseded || erasesSetting(key, value, remote[key])) {
       continue;
     }
@@ -347,7 +360,7 @@ export function reconcileSettings(row: SettingsPatch, copy: SettingsCopy, canRep
     pending,
     retained,
     settings,
-    setup_completed: remoteDone || (!managed && copy.setup_completed),
+    setup_completed: remoteDone || (!managed && (copy.setup_completed || pending.setup_completed === true)),
     updated_at: updatedAt,
   };
 }

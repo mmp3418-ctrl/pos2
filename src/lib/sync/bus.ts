@@ -23,6 +23,22 @@ export function subscribeSync(listener: SyncListener): () => void {
   };
 }
 
+const lateListeners = new Set<() => void>();
+
+/** Tells open screens that fresher data arrived after they were drawn. */
+export function emitLateRefresh(): void {
+  for (const listener of lateListeners) {
+    listener();
+  }
+}
+
+export function subscribeLateRefresh(listener: () => void): () => void {
+  lateListeners.add(listener);
+  return () => {
+    lateListeners.delete(listener);
+  };
+}
+
 export function domainsOverlap(
   watched: readonly SyncDomain[],
   incoming: readonly SyncDomain[],

@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { RotateCw } from "lucide-react";
 
 import { DashboardChrome } from "@/components/layout/dashboard-chrome";
-import { signOutAndLeave } from "@/lib/auth/pos-auth";
-import { restorePosSession } from "@/lib/auth/pos-session";
+import { Icon } from "@/components/ui/Icon";
+import { restoreStoredSession } from "@/lib/auth/pos-session";
 import { DEFAULT_CASHIER_PERMISSIONS } from "@/lib/auth/pos-user";
 import type { DashboardSession } from "@/lib/auth/session";
 import {
@@ -14,16 +15,15 @@ import {
   writeShellCache,
 } from "@/lib/cache/session-cache";
 import { idbGet, IDB_KEYS } from "@/lib/cache/idb";
-import { loadLiveShellState } from "@/lib/data/session";
 import type { LiveProfile } from "@/lib/data/session";
 import {
   DEFAULT_STORE_SETTINGS,
   loadSavedSettings,
-  preferSavedSettings,
   type LiveStoreSettings,
 } from "@/lib/data/settings";
-import type { LiveShift } from "@/lib/data/shifts";
+import { readLiveShift, type LiveShift } from "@/lib/data/shifts";
 import { createClient } from "@/lib/supabase/client";
+import { withinTime } from "@/lib/supabase/network";
 import { AppSyncProvider } from "@/providers/AppSyncProvider";
 import { HardwareProvider } from "@/providers/HardwareProvider";
 import { OfflineSyncProvider } from "@/providers/OfflineSyncProvider";
@@ -106,74 +106,88 @@ export function DashboardShell({
     () => initialShell,
   );
   const [live, setLive] = useState<ShellState | null>(null);
+  const [unreadable, setUnreadable] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const shell = live ?? cached ?? initialShell ?? FALLBACK_SHELL;
 
   useEffect(() => {
     let cancelled = false;
 
+    // Only device storage is read here; AppSyncProvider refreshes from the database.
     async function hydrate() {
-      const stored = await restorePosSession();
+      let stored;
+      try {
+        stored = await restoreStoredSession();
+      } catch (cause) {
+        console.warn("stored session unreadable", cause);
+        if (!cancelled) {
+          setUnreadable(true);
+        }
+        return;
+      }
       if (cancelled) {
         return;
       }
       if (!stored) {
-        await signOutAndLeave();
+        window.location.replace("/login");
         return;
       }
 
-      const cachedShell = getCachedShell() ?? asShellState(await idbGet(IDB_KEYS.shell));
-      const saved = await loadSavedSettings();
+      const [cachedShell, saved] = await Promise.all([
+        getCachedShell() ?? idbGet(IDB_KEYS.shell).then(asShellState),
+        withinTime(loadSavedSettings(), 4000, null),
+      ]);
+      const cachedSettings = cachedShell?.storeSettings;
+      const storeSettings = saved ?? (cachedSettings?.store_name ? cachedSettings : FALLBACK_SHELL.storeSettings);
+      const known = cachedShell?.profile.id === stored.user.id ? (cachedShell.activeShift ?? null) : null;
+      const shift = await withinTime(
+        readLiveShift(createClient(), stored.user.id, storeSettings.currency_code, storeSettings.locale, { localOnly: true }),
+        3000,
+        undefined,
+      );
       if (cancelled) {
         return;
       }
-      const cachedSettings = cachedShell?.storeSettings;
-      const storeSettings = saved ?? (cachedSettings?.store_name ? cachedSettings : FALLBACK_SHELL.storeSettings);
-      const restored: ShellState =
-        cachedShell?.profile.id === stored.user.id
-          ? { ...cachedShell, storeSettings, profile: stored.user }
-          : { ...FALLBACK_SHELL, storeSettings, profile: stored.user };
+      const restored: ShellState = { storeSettings, profile: stored.user, activeShift: shift === undefined ? known : shift };
       writeShellCache(restored);
-      setLive((current) => current ?? restored);
-
-      try {
-        if (typeof navigator !== "undefined" && navigator.onLine === false) {
-          return;
-        }
-
-        const nextLive = await loadLiveShellState(createClient(), stored.user.id);
-        if (cancelled) {
-          return;
-        }
-
-        if (!nextLive.profile) {
-          return;
-        }
-
-        if (!nextLive.profile.is_active) {
-          await signOutAndLeave();
-          return;
-        }
-
-        const next: ShellState = {
-          storeSettings: preferSavedSettings(restored.storeSettings, nextLive.storeSettings),
-          profile: nextLive.profile,
-          activeShift: nextLive.activeShift,
-        };
-        setLive(next);
-        writeShellCache(next);
-      } catch {
-        // Keep the last cached shell when the network is unavailable.
-      }
+      setLive(restored);
     }
 
-    void hydrate();
+    hydrate().catch((cause: unknown) => {
+      console.warn("restoring the app failed", cause);
+      if (!cancelled) {
+        setUnreadable(true);
+      }
+    });
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
   const session = useMemo(() => toSession(shell), [shell]);
+
+  if (unreadable && !shell.profile.id) {
+    return (
+      <main className="flex min-h-dvh items-center justify-center p-4">
+        <section role="alert" className="app-card flex w-full max-w-md flex-col items-center gap-4 p-8 text-center">
+          <h1 className="text-xl font-semibold text-foreground">تعذر قراءة بيانات الجلسة على هذا الجهاز</h1>
+          <p className="text-muted">أغلق النوافذ الأخرى للمنظومة ثم أعد المحاولة.</p>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              setUnreadable(false);
+              setAttempt((count) => count + 1);
+            }}
+          >
+            <Icon icon={RotateCw} />
+            إعادة المحاولة
+          </button>
+        </section>
+      </main>
+    );
+  }
 
   return (
     <AppSyncProvider

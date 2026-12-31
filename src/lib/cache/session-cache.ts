@@ -1,4 +1,6 @@
+import { idbSet, IDB_KEYS } from "@/lib/cache/idb";
 import { instanceCookie, instanceScoped, clearInstanceStorage } from "@/lib/instance";
+import { persistOfflineStoreSettings } from "@/lib/offline-db";
 
 const SHELL_KEY = instanceScoped("manzuma.shell.v1");
 const SHELL_COOKIE = instanceCookie("manzuma_shell");
@@ -86,9 +88,7 @@ export function readShellCache<T>(): T | null {
 export function writeShellCache(value: unknown): void {
   writeSessionCache(SHELL_KEY, value);
   writeShellCookie(value);
-  void import("@/lib/cache/idb").then(({ idbSet, IDB_KEYS }) => {
-    void idbSet(IDB_KEYS.shell, value);
-  });
+  void idbSet(IDB_KEYS.shell, value);
 }
 
 export function parseShellCookie(raw: string | undefined): unknown {
@@ -147,13 +147,9 @@ export function readModuleCache<T>(moduleKey: string): T | null {
 
 export function writeModuleCache(moduleKey: string, value: unknown): void {
   writeSessionCache(`${MODULE_PREFIX}${moduleKey}`, value);
-  void import("@/lib/cache/idb").then(({ idbSet }) => {
-    void idbSet(`module.${moduleKey}`, value);
-  });
+  void idbSet(`module.${moduleKey}`, value);
   if (moduleKey === "settings" && value && typeof value === "object") {
-    void import("@/lib/offline-db").then(({ persistOfflineStoreSettings }) => {
-      void persistOfflineStoreSettings(value as Record<string, unknown>);
-    });
+    void persistOfflineStoreSettings(value as Record<string, unknown>);
   }
 }
 

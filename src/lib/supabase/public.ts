@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 
 import { requireSupabasePublicConfig } from "@/lib/env";
+import { createGuardedFetch } from "@/lib/supabase/network";
 import type { Database } from "@/types/database";
 
 export function createPublicClient() {
@@ -12,5 +13,7 @@ export function createPublicClient() {
       autoRefreshToken: false,
       detectSessionInUrl: false,
     },
+    db: { retry: false },
+    global: { fetch: createGuardedFetch("server") },
   });
 }

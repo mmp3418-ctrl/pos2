@@ -1,4 +1,4 @@
-import { writeModuleCache, writeShellCache } from "@/lib/cache/session-cache";
+import { readShellCache, writeModuleCache, writeShellCache } from "@/lib/cache/session-cache";
 import { loadLiveShellState } from "@/lib/data/session";
 import { completeSaleInstant } from "@/lib/data/pos";
 import { flushPendingSettings } from "@/lib/dual-write-settings";
@@ -99,6 +99,8 @@ async function replaySale(sale: QueuedOfflineSale): Promise<"ok" | "retry" | "fa
   }
 }
 
+let drainingLegacy: Promise<void> | null = null;
+
 async function drainLegacySales(): Promise<void> {
   const seen = new Set<string>();
 
@@ -130,7 +132,10 @@ async function drainLegacySales(): Promise<void> {
 
 /** Sends everything queued, oldest first. */
 export async function flushPendingOperations(): Promise<void> {
-  await drainLegacySales();
+  drainingLegacy ??= drainLegacySales().finally(() => {
+    drainingLegacy = null;
+  });
+  await drainingLegacy;
   await flushQueue();
 }
 
@@ -143,12 +148,16 @@ async function refreshOfflineCatalogs(userId: string): Promise<void> {
     if (!pulled && (failed.includes("pos") || failed.includes("products"))) {
       throw new Error(`catalog refresh failed: ${failed.join(", ")}`);
     }
-    writeShellCache({
-      storeSettings: shell.storeSettings,
-      profile: shell.profile,
-      activeShift: shell.activeShift,
-    });
-    writeModuleCache("settings", shell.storeSettings);
+    // Read again, so edits saved while the modules loaded are kept.
+    const latest = await loadLiveShellState(createClient(), userId);
+    if (latest.profile?.is_active && !latest.storeSettings.uninitialized) {
+      writeShellCache({
+        storeSettings: latest.storeSettings,
+        profile: latest.profile,
+        activeShift: latest.shiftKnown ? latest.activeShift : (readShellCache<{ activeShift?: unknown }>()?.activeShift ?? null),
+      });
+      writeModuleCache("settings", latest.storeSettings);
+    }
   }
 }
 

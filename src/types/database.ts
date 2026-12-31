@@ -674,6 +674,10 @@ export type Database = {
         Args: CompleteSaleInstantArgs;
         Returns: CompleteSaleResult;
       };
+      create_sale_atomic: {
+        Args: { p_payload: Json };
+        Returns: Json;
+      };
       complete_sale_instant_keyed: {
         Args: CompleteSaleInstantKeyedArgs;
         Returns: CompleteSaleResult;

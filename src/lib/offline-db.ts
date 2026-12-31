@@ -3,6 +3,9 @@ import { MIRRORED_TABLES } from "@/lib/offline/tables";
 
 const DB_NAME = instanceScoped("manzuma-offline");
 const DB_VERSION = 4;
+// Some browsers never answer an open request; callers must not wait forever.
+const OPEN_TIMEOUT_MS = 8000;
+export const LOCAL_SETTINGS_ID = "default";
 
 export const OFFLINE_STORES = {
   kv: "kv",
@@ -48,6 +51,11 @@ let connection: Promise<IDBDatabase> | null = null;
 function connect(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+    let abandoned = false;
+    const timer = setTimeout(() => {
+      abandoned = true;
+      reject(new Error("تعذر فتح التخزين المحلي."));
+    }, OPEN_TIMEOUT_MS);
     request.onupgradeneeded = (event) => {
       const db = request.result;
       ensureStore(db, OFFLINE_STORES.kv);
@@ -66,7 +74,12 @@ function connect(): Promise<IDBDatabase> {
       }
     };
     request.onsuccess = () => {
+      clearTimeout(timer);
       const db = request.result;
+      if (abandoned) {
+        db.close();
+        return;
+      }
       const forget = () => {
         connection = null;
       };
@@ -77,8 +90,10 @@ function connect(): Promise<IDBDatabase> {
       db.onclose = forget;
       resolve(db);
     };
-    request.onerror = () =>
+    request.onerror = () => {
+      clearTimeout(timer);
       reject(request.error ?? new Error("تعذر فتح التخزين المحلي."));
+    };
   });
 }
 
@@ -112,10 +127,26 @@ async function withStore<T>(
       }
       request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
       request.onerror = () => reject(request.error);
+      tx.onabort = () => reject(tx.error ?? new Error("local transaction aborted"));
     });
   } catch {
     return null;
   }
+}
+
+/** Like kvGet, but a storage failure throws. */
+export async function kvGetStrict<T>(key: string): Promise<T | null> {
+  if (!canUseIdb()) {
+    return null;
+  }
+  const db = await openOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(OFFLINE_STORES.kv, "readonly");
+    const request = tx.objectStore(OFFLINE_STORES.kv).get(key);
+    request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
+    request.onerror = () => reject(request.error);
+    tx.onabort = () => reject(tx.error ?? new Error("local transaction aborted"));
+  });
 }
 
 export async function kvGet<T>(key: string): Promise<T | null> {
@@ -162,6 +193,7 @@ export async function clearCachedShells(): Promise<void> {
       );
       const kv = tx.objectStore(OFFLINE_STORES.kv);
       kv.delete("shell");
+      kv.delete("auth.unlock");
       kv.delete("store_settings.current");
       kv.delete(IDBKeyRange.bound("module.", "module.\uffff"));
       tx.objectStore(OFFLINE_STORES.storeSettings).clear();
@@ -273,13 +305,14 @@ export async function persistOfflineStoreSettings(
   }
   await kvSet("store_settings.current", settings);
   return replaceAll(OFFLINE_STORES.storeSettings, [
-    { ...settings, id: "current", remote_id: settings.remote_id ?? settings.id },
+    { ...settings, id: LOCAL_SETTINGS_ID, remote_id: settings.remote_id ?? settings.id },
   ]);
 }
 
 export async function readOfflineStoreSettings<T>(): Promise<T | null> {
   const rows = await getAll<T & { id?: string; remote_id?: string | boolean }>(OFFLINE_STORES.storeSettings);
-  const current = rows.find((row) => row.id === "current") ?? rows[0];
+  // Earlier versions stored the row under "current".
+  const current = rows.find((row) => row.id === LOCAL_SETTINGS_ID) ?? rows.find((row) => row.id === "current") ?? rows[0];
   if (current) {
     if (current.remote_id === undefined) {
       return current;

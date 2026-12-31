@@ -1,5 +1,6 @@
 import type { AppDb } from "@/lib/data/db";
-import { readOfflineStoreSettings } from "@/lib/offline-db";
+import { kvGet, readOfflineStoreSettings } from "@/lib/offline-db";
+import { isOnline } from "@/lib/offline/connectivity";
 import {
   DEFAULT_ENABLED_ROUTES,
   resolveEnabledRoutes,
@@ -14,7 +15,7 @@ import {
   readSetting,
   settingsColumn,
 } from "@/lib/settings/local-store";
-import { settingsTime } from "@/lib/settings/reconcile";
+import { guardSettingsPatch, settingsTime } from "@/lib/settings/reconcile";
 import { normalizeCurrencyCode } from "@/lib/settings/currency";
 import {
   DEFAULT_STORE_OPTIONS,
@@ -206,13 +207,17 @@ export async function loadSavedSettings(): Promise<LiveStoreSettings | null> {
   const record = stored && !isAbandonedSetup(stored) ? stored : null;
   if (cached?.store_name && !cached.uninitialized) {
     const newer = record && (settingsTime(record.updated_at) ?? 0) > (settingsTime(cached.updated_at) ?? 0);
-    const edits = record ? { ...(newer ? record.settings : {}), ...localSettingsOverlay(cached, record) } : {};
+    const edits = record ? { ...(newer ? guardSettingsPatch(record.settings, cached) : {}), ...localSettingsOverlay(cached, record) } : {};
     return withSettingsDefaults({
       ...cached,
       ...edits,
       updated_at: newer ? record.updated_at : (cached.updated_at ?? null),
       setup_completed: cached.setup_completed || record?.setup_completed === true,
     });
+  }
+  const mirrored = await kvGet<Record<string, unknown>>("mirror.settings");
+  if (mirrored && typeof mirrored === "object" && (asString(mirrored.store_name) || asString(mirrored.name))) {
+    return mapSettingsRow(mirrored);
   }
   if (record && asString(record.settings.store_name)) {
     return {
@@ -231,6 +236,12 @@ export function preferSavedSettings(current: LiveStoreSettings, next: LiveStoreS
 }
 
 export async function loadStoreSettings(db: AppDb): Promise<LiveStoreSettings> {
+  if (typeof window !== "undefined" && !isOnline()) {
+    const saved = await loadSavedSettings();
+    if (saved) {
+      return saved;
+    }
+  }
   const [result, record] = await Promise.all([fetchSettingsRow(db), hydrateLocalSettings()]);
 
   if (!result.error && result.data) {

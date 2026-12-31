@@ -10,6 +10,8 @@ const CHANNEL = instanceScoped("manzuma-sync-queue");
 export type MirrorMeta = {
   owner: string | null;
   pulled_at: string | null;
+  /** Operations were recorded here before any copy of the database arrived. */
+  local_only?: boolean;
   seq: number;
   /** Columns each table has in the database; null marks a missing table. */
   columns: Partial<Record<MirroredTable, string[] | null>>;
@@ -17,6 +19,10 @@ export type MirrorMeta = {
   ids: Record<string, string>;
   /** Tables with more rows in the database than this device keeps. */
   truncated?: MirroredTable[];
+  /** When the read behind each table's copy started, shared across tabs. */
+  read_at?: Partial<Record<MirroredTable, number>>;
+  /** Whether sales reach a function that deduplicates them. */
+  keyed_sales?: boolean;
   /** Whether migration 021 is installed. */
   keyed?: boolean;
   /** Whether sync_operation accepts every kind of operation. */

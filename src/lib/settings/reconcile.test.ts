@@ -6,7 +6,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchSettingsRow } from "./canonical-row";
 import type { SettingsPatch } from "./columns";
 import { parseLocalSettings } from "./local-store";
-import { changedSettings, fullSettingsPayload, guardSettingsPatch, reconcileSettings, type SettingsCopy } from "./reconcile";
+import { changedSettings, fullSettingsPayload, guardSettingsPatch, mergeSettingsForm, reconcileSettings, type SettingsCopy } from "./reconcile";
 import { writeRemoteSettings, type SettingsRemote } from "./remote-write";
 
 const T1 = "2026-12-30T10:00:00.123456+00:00";
@@ -151,4 +151,33 @@ test("reads address the canonical row", async () => {
   const result = await fetchSettingsRow({ from: () => query } as unknown as SupabaseClient);
   assert.deepEqual(filters, [["id", "default"]]);
   assert.equal(result.data, saved);
+});
+
+test("a background refresh keeps unsaved form edits", () => {
+  const next = { ...local, store_name: "من السحابة", address: "بنغازي", updated_at: T3 };
+  const merged = mergeSettingsForm({ ...local, store_name: "قيد الكتابة", updated_at: T1 }, { ...local, updated_at: T2 }, next);
+  assert.deepEqual(merged, { ...next, store_name: "قيد الكتابة" });
+  assert.deepEqual(mergeSettingsForm({ ...local, updated_at: T1 }, { ...local, updated_at: T1 }, next), next);
+});
+
+test("a queued setup completion survives a newer row", () => {
+  const queued = copy({ setup_completed: false, pending: { setup_completed: true }, pending_db_sync: true, updated_at: T2 });
+  const merged = reconcileSettings({ ...saved, setup_completed: false, updated_at: T3 }, queued);
+  assert.equal(merged.pending.setup_completed, true);
+  assert.equal(merged.setup_completed, true);
+});
+
+test("saves to a hidden row carry the saved identity", async () => {
+  const sent: SettingsPatch[] = [];
+  const remote: SettingsRemote = {
+    read: async () => null,
+    sync: async (payload) => (sent.push(payload), { ok: true }),
+    update: async () => ({ ok: true }),
+  };
+  await writeRemoteSettings(remote, { receipt_copies: 3, store_name: "" }, { saved: { ...local, phone: "" }, completed: true });
+  assert.equal(sent[0].id, "default");
+  assert.equal(sent[0].store_name, "متجر النور");
+  assert.equal(sent[0].setup_completed, true);
+  assert.equal(sent[0].receipt_copies, 3);
+  assert.ok(!("phone" in sent[0]));
 });

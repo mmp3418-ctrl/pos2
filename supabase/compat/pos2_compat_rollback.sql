@@ -35,7 +35,7 @@ BEGIN
       'pos_actor', 'is_staff', 'is_admin', 'has_pos_users', 'authenticate_pos_user', 'list_pos_users',
       'create_pos_user', 'update_pos_user', 'end_pos_session', 'get_setup_status', 'get_public_store_branding',
       'upsert_store_settings_sync', 'freeze_document_snapshot', 'reset_system', 'upsert_shift_sync', 'close_shift',
-      'complete_sale_instant', 'complete_sale_instant_keyed', 'complete_sale', 'sync_operation', 'adjust_stock',
+      'create_sale_atomic', 'complete_sale_instant', 'complete_sale_instant_keyed', 'complete_sale', 'sync_operation', 'adjust_stock',
       'refund_sale', 'record_customer_payment', 'record_supplier_payment', 'complete_purchase',
       'create_pos_logo_ticket', 'pos_logo_ticket_valid')
   LOOP
@@ -45,7 +45,7 @@ BEGIN
   FOR r IN
     SELECT oid::regprocedure AS signature FROM pg_proc WHERE pronamespace = 'pos_private'::regnamespace
       AND proname IN ('authenticate_pos_user', 'create_pos_user', 'list_pos_users', 'update_pos_user', 'has_pos_users',
-                      'upsert_store_settings_sync')
+                      'upsert_store_settings_sync', 'upsert_shift_sync', 'create_sale_atomic')
   LOOP
     EXECUTE format('ALTER FUNCTION %s SET SCHEMA public', r.signature);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO anon, authenticated', r.signature);

@@ -6,15 +6,19 @@ import { parseSetupFlag } from "@/lib/setup/state";
 
 type RpcError = { code?: string; message?: string };
 
-/** Network failures and timeouts carry no database error code. */
-function isUnreachable(error: RpcError | null): boolean {
-  return Boolean(error && !error.code);
+/** Network failures, timeouts and outages say nothing about the store. */
+function isUnreachable({ error, status }: { error: RpcError | null; status?: number }): boolean {
+  if (!error) {
+    return false;
+  }
+  const code = error.code ?? "";
+  return !code || (status ?? 0) >= 500 || status === 429 || code.startsWith("08") || code.startsWith("PGRST00") || code.startsWith("57");
 }
 
 async function readHasUsers(db: AppDb, timeoutMs: number): Promise<boolean | null> {
-  const { data, error } = await db.rpc("has_pos_users").abortSignal(AbortSignal.timeout(timeoutMs));
-  const answer = error ? null : parseHasUsers(data);
-  if (answer !== null || isUnreachable(error)) {
+  const response = await db.rpc("has_pos_users").abortSignal(AbortSignal.timeout(timeoutMs));
+  const answer = response.error ? null : parseHasUsers(response.data);
+  if (answer !== null || isUnreachable(response)) {
     return answer;
   }
 
@@ -24,17 +28,19 @@ async function readHasUsers(db: AppDb, timeoutMs: number): Promise<boolean | nul
     console.warn("pos users check failed", listed.error.code || "network");
     return null;
   }
-  const rows = listed.data === null ? [] : Array.isArray(listed.data) ? listed.data : asRecord(listed.data)?.users;
+  const body = asRecord(listed.data);
+  const rows = Array.isArray(listed.data) ? listed.data : body?.ok === false ? null : body?.users;
+  // An empty or unexpected body is no proof that the store has no users.
   return Array.isArray(rows) ? rows.length > 0 : null;
 }
 
 async function readSetupCompleted(db: AppDb, timeoutMs: number): Promise<boolean | null> {
-  const { data, error } = await fetchSettingsRow(db, "setup_completed", {
+  const response = await fetchSettingsRow(db, "setup_completed", {
     signal: AbortSignal.timeout(timeoutMs),
     retry: false,
   });
-  const stored = error ? null : parseSetupFlag(data?.setup_completed);
-  if (stored !== null || isUnreachable(error)) {
+  const stored = response.error ? null : parseSetupFlag(response.data?.setup_completed);
+  if (stored !== null || isUnreachable(response)) {
     return stored;
   }
 
