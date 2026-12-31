@@ -4,7 +4,6 @@ import { InstantModule } from "@/components/layout/InstantModule";
 import { PosWorkspace } from "@/components/pos/PosWorkspace";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { loadPosCatalog } from "@/lib/data/pos";
-import { createClient } from "@/lib/supabase/client";
 import { useAppSync } from "@/providers/AppSyncProvider";
 
 export function PosInstantPage() {
@@ -18,7 +17,7 @@ export function PosInstantPage() {
     <InstantModule
       cacheKey="pos"
       title="نقطة البيع"
-      load={() => loadPosCatalog(createClient())}
+      load={(db) => loadPosCatalog(db)}
     >
       {(catalog) => (
         <PosWorkspace

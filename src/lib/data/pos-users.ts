@@ -16,12 +16,14 @@ import { describeAuthError, envelopeToken, envelopeUser, readAuthEnvelope, type 
 import type { AppDb } from "@/lib/data/db";
 import type { Database, UserRole } from "@/types/database";
 
-const RPC_TIMEOUT_MS = 15_000;
+const RPC_TIMEOUT_MS = 10_000;
+const LIST_TIMEOUT_MS = 6000;
 const NETWORK_ERROR = "تعذر الاتصال بالخادم. تحقق من الشبكة ثم أعد المحاولة.";
 const MISSING_FUNCTION_ERROR = "دوال تسجيل الدخول غير مثبتة في قاعدة البيانات.";
 
 type RpcError = { code?: string; message?: string };
-type Failure = { ok: false; error: string };
+/** `unreachable` marks a failure in which the database gave no answer. */
+type Failure = { ok: false; error: string; unreachable?: boolean };
 type UpdateArgs = Database["public"]["Functions"]["update_pos_user"]["Args"];
 
 export type StoreUserRow = PosUser & { last_login_at: string | null };
@@ -58,6 +60,10 @@ function readEnvelope(
 
 const timeout = () => AbortSignal.timeout(RPC_TIMEOUT_MS);
 
+function isUnreachable({ error, status }: { error: RpcError | null; status: number }): boolean {
+  return Boolean(error) && (!error?.code || status === 0 || status === 408 || status >= 500);
+}
+
 export async function authenticatePosUser(
   db: AppDb,
   username: string,
@@ -72,7 +78,7 @@ export async function authenticatePosUser(
     "اسم المستخدم أو كلمة المرور غير صحيحة.",
   );
   if (!outcome.ok) {
-    return outcome;
+    return isUnreachable(result) ? { ok: false, error: NETWORK_ERROR, unreachable: true } : outcome;
   }
 
   const session = parsePosSession({
@@ -92,17 +98,19 @@ export async function authenticatePosUser(
 export async function listPosUsers(
   db: AppDb,
 ): Promise<{ ok: true; users: StoreUserRow[] } | Failure> {
-  const { data, error } = await db.rpc("list_pos_users").abortSignal(timeout());
+  const response = await db.rpc("list_pos_users").abortSignal(AbortSignal.timeout(LIST_TIMEOUT_MS));
+  const { data, error } = response;
   if (error) {
-    return { ok: false, error: describeRpcError("list_pos_users", error, "تعذر تحميل المستخدمين.") };
+    const described = describeRpcError("list_pos_users", error, "تعذر تحميل المستخدمين.");
+    return isUnreachable(response) ? { ok: false, error: NETWORK_ERROR, unreachable: true } : { ok: false, error: described };
   }
   const body = asRecord(data);
   const rows = body && body.ok !== false && Array.isArray(body.users) ? body.users : data;
-  if (rows !== null && !Array.isArray(rows)) {
-    return { ok: false, error: "تعذر تحميل المستخدمين." };
+  if (!Array.isArray(rows)) {
+    return { ok: false, error: "تعذر تحميل المستخدمين.", unreachable: data === null };
   }
 
-  const users = (rows ?? []).flatMap((row) => {
+  const users = rows.flatMap((row) => {
     const user = parsePosUser(row);
     const lastLogin = asRecord(row)?.last_login_at;
     return user ? [{ ...user, last_login_at: typeof lastLogin === "string" ? lastLogin : null }] : [];

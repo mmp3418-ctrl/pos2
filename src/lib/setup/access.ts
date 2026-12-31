@@ -21,6 +21,14 @@ export function resolveStoreConfigured({ hasUsers, setupCompleted }: RemoteSetup
   return hasUsers === false ? false : null;
 }
 
+/**
+ * Whether the database positively says the store is empty. A signed-in device
+ * gives up its session only on this answer.
+ */
+export function isConfirmedEmpty({ hasUsers, setupCompleted }: RemoteSetupState): boolean {
+  return hasUsers === false && setupCompleted === false;
+}
+
 /** Reads the answer of has_pos_users, which may be a flag, a count, or an object. */
 export function parseHasUsers(value: unknown): boolean | null {
   if (typeof value === "boolean") {

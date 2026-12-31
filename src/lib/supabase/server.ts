@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 
 import { POS_SESSION_COOKIE, POS_SESSION_HEADER, decodePosSession } from "@/lib/auth/pos-user";
 import { requireSupabasePublicConfig } from "@/lib/env";
+import { createGuardedFetch } from "@/lib/supabase/network";
 import type { Database } from "@/types/database";
 
 export async function createClient() {
@@ -12,6 +13,7 @@ export async function createClient() {
 
   return createSupabaseClient<Database>(url, anonKey, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-    global: token ? { headers: { [POS_SESSION_HEADER]: token } } : undefined,
+    db: { retry: false },
+    global: { fetch: createGuardedFetch("server"), ...(token ? { headers: { [POS_SESSION_HEADER]: token } } : {}) },
   });
 }

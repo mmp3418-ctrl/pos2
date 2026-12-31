@@ -56,7 +56,7 @@ export async function saveProduct(
       input.productId
         ? { kind: "product_update", payload: { id: input.productId, fields: { ...writePayload } } }
         : { kind: "product_create", payload: { id, fields: { ...writePayload }, opening_stock: input.openingStock ?? "0" } },
-    { id: input.productId ? undefined : input.clientId },
+    { id: input.productId ? undefined : input.clientId, standalone: !input.productId },
   );
   if (local) {
     return local.item ? { error: null, productId: input.productId ?? local.item.id } : { error: local.error };

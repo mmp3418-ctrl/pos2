@@ -2,8 +2,7 @@
 
 import { instanceScoped } from "@/lib/instance";
 import { useCallback, useState } from "react";
-import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { AppLink as Link } from "@/components/layout/AppLink";
 import { PackageMinus, X } from "lucide-react";
 
 import { Icon } from "@/components/ui/Icon";
@@ -19,8 +18,7 @@ function readDismissed(): number | null {
   return raw === null ? null : Number(raw);
 }
 
-function ActiveLowStockBanner({ threshold }: { threshold: number }) {
-  const pathname = usePathname();
+function ActiveLowStockBanner({ threshold, pathname }: { threshold: number; pathname: string }) {
   const [count, setCount] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
 
@@ -71,7 +69,7 @@ function ActiveLowStockBanner({ threshold }: { threshold: number }) {
   );
 }
 
-export function LowStockBanner() {
+export function LowStockBanner({ pathname }: { pathname: string }) {
   const { storeSettings } = useAppSync();
   if (
     !storeSettings.low_stock_alert_enabled ||
@@ -79,5 +77,5 @@ export function LowStockBanner() {
   ) {
     return null;
   }
-  return <ActiveLowStockBanner threshold={storeSettings.low_stock_threshold} />;
+  return <ActiveLowStockBanner threshold={storeSettings.low_stock_threshold} pathname={pathname} />;
 }

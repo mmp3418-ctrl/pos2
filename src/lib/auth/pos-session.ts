@@ -7,13 +7,15 @@ import {
 } from "@/lib/auth/pos-user";
 import { clearSessionCache } from "@/lib/cache/session-cache";
 import { instanceScoped } from "@/lib/instance";
-import { clearCachedShells, kvGet, kvSet } from "@/lib/offline-db";
+import { clearCachedShells, kvGet, kvGetStrict, kvSet } from "@/lib/offline-db";
 
 const STORAGE_KEY = instanceScoped("manzuma.pos-session.v1");
 const IDB_KEY = "auth.session";
 const COOKIE_MAX_AGE = 60 * 60 * 24 * 30;
 
 let signedOut = false;
+// Covers browsers that refuse both session storage and cookies.
+let held: PosSession | null = null;
 
 function readCookie(): string | null {
   const prefix = `${POS_SESSION_COOKIE}=`;
@@ -27,6 +29,7 @@ function writeCookie(value: string, maxAge: number): void {
 }
 
 function writeTabSession(session: PosSession): void {
+  held = session;
   const raw = JSON.stringify(session);
   try {
     window.sessionStorage.setItem(STORAGE_KEY, raw);
@@ -50,7 +53,7 @@ export function readPosSession(): PosSession | null {
   } catch (error) {
     console.warn("session storage unavailable", error);
   }
-  return decodePosSession(readCookie());
+  return decodePosSession(readCookie()) ?? held;
 }
 
 export async function restorePosSession(): Promise<PosSession | null> {
@@ -60,6 +63,23 @@ export async function restorePosSession(): Promise<PosSession | null> {
     return session;
   }
   return null;
+}
+
+/** Throws when browser storage fails, so a read error is not taken for a missing session. */
+export async function restoreStoredSession(): Promise<PosSession | null> {
+  if (signedOut) {
+    return null;
+  }
+  const known = readPosSession();
+  const session = known ?? parsePosSession(await kvGetStrict(IDB_KEY));
+  if (!session || signedOut) {
+    return null;
+  }
+  writeTabSession(session);
+  if (known && !parsePosSession(await kvGet(IDB_KEY)) && !signedOut) {
+    await kvSet(IDB_KEY, known);
+  }
+  return session;
 }
 
 export async function savePosSession(session: PosSession): Promise<void> {
@@ -79,6 +99,7 @@ export async function updatePosSessionUser(user: PosUser): Promise<void> {
 
 export async function clearPosSession(): Promise<void> {
   signedOut = true;
+  held = null;
   try {
     window.sessionStorage.removeItem(STORAGE_KEY);
   } catch (error) {

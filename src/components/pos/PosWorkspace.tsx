@@ -26,6 +26,7 @@ import { includedTaxMinor, roundingAdjustmentMinor } from "@/lib/pricing";
 import { effectiveTaxRate } from "@/lib/settings/options";
 import { computeCartTotals, sumCartSubtotal } from "@/lib/pos/cart-math";
 import { checkoutSale, completeSaleInstant, loadPosCatalog } from "@/lib/data/pos";
+import { isOnline } from "@/lib/offline/connectivity";
 import { newId } from "@/lib/offline/engine";
 import { snapshotFromStore } from "@/lib/data/invoice-snapshot";
 import { playBarcodeBeep, unlockBarcodeAudio } from "@/lib/pos/barcode-beep";
@@ -627,7 +628,7 @@ export function PosWorkspace({
       };
       const options = { idempotencyKey, snapshot: identitySnapshot };
       const local = await checkoutSale(saleArgs, options);
-      if (!local && navigator.onLine === false) {
+      if (!local && !isOnline()) {
         queueLocalSale(null);
         return;
       }

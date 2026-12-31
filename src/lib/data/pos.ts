@@ -44,7 +44,7 @@ export async function checkoutSale(
         created_at: at,
       },
     }),
-    { id: options.idempotencyKey },
+    { id: options.idempotencyKey, ownFallback: true },
   );
   if (!local) {
     return null;

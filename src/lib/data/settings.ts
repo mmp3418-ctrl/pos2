@@ -1,5 +1,6 @@
 import type { AppDb } from "@/lib/data/db";
-import { readOfflineStoreSettings } from "@/lib/offline-db";
+import { kvGet, readOfflineStoreSettings } from "@/lib/offline-db";
+import { isOnline } from "@/lib/offline/connectivity";
 import {
   DEFAULT_ENABLED_ROUTES,
   resolveEnabledRoutes,
@@ -214,6 +215,10 @@ export async function loadSavedSettings(): Promise<LiveStoreSettings | null> {
       setup_completed: cached.setup_completed || record?.setup_completed === true,
     });
   }
+  const mirrored = await kvGet<Record<string, unknown>>("mirror.settings");
+  if (mirrored && typeof mirrored === "object" && (asString(mirrored.store_name) || asString(mirrored.name))) {
+    return mapSettingsRow(mirrored);
+  }
   if (record && asString(record.settings.store_name)) {
     return {
       ...mapSettingsRow({ ...record.settings, updated_at: record.updated_at }),
@@ -231,6 +236,12 @@ export function preferSavedSettings(current: LiveStoreSettings, next: LiveStoreS
 }
 
 export async function loadStoreSettings(db: AppDb): Promise<LiveStoreSettings> {
+  if (typeof window !== "undefined" && !isOnline()) {
+    const saved = await loadSavedSettings();
+    if (saved) {
+      return saved;
+    }
+  }
   const [result, record] = await Promise.all([fetchSettingsRow(db), hydrateLocalSettings()]);
 
   if (!result.error && result.data) {

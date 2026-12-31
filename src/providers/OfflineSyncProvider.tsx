@@ -34,6 +34,7 @@ import { isAbandonedSetup, readLocalSettings, subscribeLocalSettings } from "@/l
 import { useAppSync } from "@/providers/AppSyncProvider";
 
 const FLUSH_INTERVAL_MS = 20_000;
+const OFFLINE_PROBE_MS = 8000;
 
 type OfflineSyncContextValue = {
   online: boolean;
@@ -91,7 +92,7 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
     if (!profile.id) {
       return;
     }
-    let wasOffline = false;
+    let wasOffline = isBrowserOffline();
 
     const flush = () => {
       flushPendingOperations().catch((error: unknown) => console.warn("sync failed", error));
@@ -113,8 +114,13 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
     }
 
     function onConnectivity() {
-      wasOffline ||= isBrowserOffline();
       refreshLocalState();
+      if (isBrowserOffline()) {
+        wasOffline = true;
+      } else if (wasOffline) {
+        wasOffline = false;
+        void syncNow();
+      }
     }
     function onOffline() {
       wasOffline = true;
@@ -132,10 +138,13 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
     }
 
     void hydrateHeldCarts();
-    void hydrateOfflineSales().then(() => {
-      refreshLocalState();
-      return check();
-    });
+    void hydrateOfflineSales()
+      .catch((error: unknown) => console.warn("reading saved sales failed", error))
+      .then(() => {
+        refreshLocalState();
+        return check();
+      })
+      .catch((error: unknown) => console.warn("connection check failed", error));
 
     const stopQueue = subscribeQueue(refreshLocalState);
     const stopSettings = subscribeLocalSettings(refreshLocalState);
@@ -147,6 +156,11 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onFocus);
     const interval = window.setInterval(() => void check(), FLUSH_INTERVAL_MS);
+    const probe = window.setInterval(() => {
+      if (isBrowserOffline() && navigator.onLine) {
+        void check();
+      }
+    }, OFFLINE_PROBE_MS);
 
     return () => {
       stopQueue();
@@ -159,6 +173,7 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onFocus);
       window.clearInterval(interval);
+      window.clearInterval(probe);
     };
   }, [profile.id, refreshLocalState, syncNow]);
 

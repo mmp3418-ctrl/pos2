@@ -4,6 +4,7 @@ import { readPosSession } from "@/lib/auth/pos-session";
 import { POS_SESSION_HEADER } from "@/lib/auth/pos-user";
 import { requireSupabasePublicConfig } from "@/lib/env";
 import { instanceScoped } from "@/lib/instance";
+import { createGuardedFetch, requestUrl } from "@/lib/supabase/network";
 import type { Database } from "@/types/database";
 
 let client: SupabaseClient<Database> | null = null;
@@ -11,8 +12,7 @@ let syncClient: SupabaseClient | null = null;
 
 function fetchWithSession(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const token = readPosSession()?.token;
-  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  if (!token || !url.includes("/rest/v1/")) {
+  if (!token || !requestUrl(input).includes("/rest/v1/")) {
     return fetch(input, init);
   }
   const headers = new Headers(init?.headers);
@@ -27,7 +27,7 @@ export function createSyncClient(): SupabaseClient {
     syncClient = createSupabaseClient(url, anonKey, {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: instanceScoped("manzuma-sync") },
       db: { retry: false },
-      global: { fetch: fetchWithSession },
+      global: { fetch: createGuardedFetch("sync", fetchWithSession) },
     });
   }
   return syncClient;
@@ -38,7 +38,9 @@ export function createClient(): SupabaseClient<Database> {
     const { url, anonKey } = requireSupabasePublicConfig();
     client = createSupabaseClient<Database>(url, anonKey, {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: instanceScoped("manzuma") },
-      global: { fetch: fetchWithSession },
+      // The library's own retries would hold the screen for several seconds.
+      db: { retry: false },
+      global: { fetch: createGuardedFetch("app", fetchWithSession) },
     });
   }
   return client;

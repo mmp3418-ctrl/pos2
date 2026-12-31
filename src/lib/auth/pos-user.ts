@@ -1,4 +1,5 @@
 import { instanceCookie } from "@/lib/instance";
+import { canonicalPath } from "@/lib/navigation/routes";
 import {
   TOGGLEABLE_ROUTES,
   firstEnabledHomePath,
@@ -76,6 +77,20 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+export type SessionVerdict = { status: "active"; user: PosUser } | { status: "revoked" } | { status: "unknown" };
+
+/**
+ * What a successful user list says about the signed-in account. Databases
+ * answer an expired or revoked token with a placeholder or an empty list.
+ */
+export function judgeSession(users: readonly PosUser[], userId: string): SessionVerdict {
+  const found = parsePosUser(users.find((user) => user.id === userId && user.username));
+  if (found) {
+    return found.is_active ? { status: "active", user: found } : { status: "revoked" };
+  }
+  return users.length > 0 ? { status: "revoked" } : { status: "unknown" };
 }
 
 /** Accepts a map of flags, a list of granted keys, or either as JSON text. */
@@ -205,10 +220,11 @@ function isWithin(pathname: string, route: string): boolean {
   return pathname === route || pathname.startsWith(`${route}/`);
 }
 
-export function canAccessPath(subject: AccessSubject, pathname: string): boolean {
+export function canAccessPath(subject: AccessSubject, requested: string): boolean {
   if (subject.role === "admin") {
     return true;
   }
+  const pathname = canonicalPath(requested);
   if (ADMIN_ONLY_ROUTES.some((route) => isWithin(pathname, route))) {
     return false;
   }

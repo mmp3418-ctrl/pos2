@@ -50,6 +50,8 @@ export type DrainHandlers = {
   save: (item: SyncItem) => Promise<void>;
   /** Whether a repeated send of this operation is safe. */
   repeatable?: (item: SyncItem) => boolean;
+  /** True once the connection is gone and nothing more should be attempted. */
+  offline?: () => boolean;
   /** Whether the signed-in account may send this operation. */
   allowed: (item: SyncItem) => boolean;
   wait: (ms: number) => Promise<void>;
@@ -76,6 +78,10 @@ export async function drainQueue(items: SyncItem[], handlers: DrainHandlers): Pr
       continue;
     }
 
+    if (handlers.offline?.()) {
+      return { synced, interrupted: true };
+    }
+
     // Left mid-send by a closed tab.
     if (original.status === "syncing" && handlers.repeatable && !handlers.repeatable(original)) {
       await handlers.save({ ...original, status: "conflict", uncertain: true, error: "توقّف الإرسال في منتصفه وقد تكون العملية سُجّلت. راجع السجل قبل إعادة المحاولة." });
@@ -89,6 +95,9 @@ export async function drainQueue(items: SyncItem[], handlers: DrainHandlers): Pr
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       if (attempt > 0) {
         await handlers.wait(400 * 2 ** (attempt - 1));
+        if (handlers.offline?.()) {
+          break;
+        }
       }
       item = { ...item, attempts: item.attempts + 1 };
       outcome = await handlers.send(item);

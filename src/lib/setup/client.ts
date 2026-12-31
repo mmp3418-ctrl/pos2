@@ -5,6 +5,7 @@ import { isMissingFunction } from "@/lib/data/pos-users";
 import { saveStoreAndAdminDualWrite } from "@/lib/dual-write-settings";
 import { clearInstanceStorage, isInstanceScoped } from "@/lib/instance";
 import { clearCachedShells, clearOfflineDb } from "@/lib/offline-db";
+import { ensureOnline } from "@/lib/offline/connectivity";
 import type { SetupAccess } from "@/lib/setup/access";
 import type { ResetResponse, SetupResult } from "@/lib/setup/contract";
 import { checkStoreConfigured } from "@/lib/setup/guard";
@@ -20,6 +21,7 @@ import { createClient } from "@/lib/supabase/client";
 import { validateLogoFile } from "@/lib/uploads/logo";
 
 export async function fetchSetupStatus(): Promise<SetupAccess> {
+  await ensureOnline();
   const { configured, remote } = await checkStoreConfigured();
   if (configured === true) {
     return "done";
@@ -41,7 +43,7 @@ export async function submitSetup(
 ): Promise<SetupResult> {
   try {
     // Another device may have finished setup while this form was open.
-    if (navigator.onLine && (await readRemoteConfigured(createClient())) === true) {
+    if ((await ensureOnline()) && (await readRemoteConfigured(createClient())) === true) {
       return { ok: false, error: "تم إعداد المنظومة من جهاز آخر.", step: "done" };
     }
 
@@ -81,6 +83,9 @@ export async function requestSystemReset(
     return { ok: false, error: "هذه العملية متاحة للمدير فقط." };
   }
 
+  if (!(await ensureOnline())) {
+    return { ok: false, error: "تصفير المنظومة يحتاج اتصالًا بالإنترنت." };
+  }
   const { error } = await createClient()
     .rpc("reset_system", { p_confirmation: RESET_CONFIRMATION, p_keep_profiles: keepProfiles })
     .abortSignal(AbortSignal.timeout(60_000));

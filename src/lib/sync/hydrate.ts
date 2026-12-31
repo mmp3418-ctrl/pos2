@@ -7,12 +7,15 @@ import type { AppDb } from "@/lib/data/db";
 import { loadExpensesModule } from "@/lib/data/expenses";
 import { loadProductsModule } from "@/lib/data/inventory";
 import { loadPosCatalog } from "@/lib/data/pos";
+import { loadPurchasesModule } from "@/lib/data/purchases";
+import { loadStoreKpis } from "@/lib/data/reports";
 import { loadSalesModule } from "@/lib/data/sales";
 import { loadLiveShellState } from "@/lib/data/session";
 import type { LiveStoreSettings } from "@/lib/data/settings";
 import { flushPendingSettings, pullStoreSettings } from "@/lib/dual-write-settings";
 import { persistOfflineStoreSettings } from "@/lib/offline-db";
 import { isBrowserOffline } from "@/lib/offline/connectivity";
+import { acceptsOnlySyncFunctions } from "@/lib/offline/engine";
 import { refreshMirror } from "@/lib/offline/mirror";
 import { MIRRORED_TABLES } from "@/lib/offline/tables";
 import { saveLocalSetupFlag } from "@/lib/setup/state";
@@ -22,6 +25,7 @@ import type { SyncDomain } from "@/lib/sync/domains";
 
 type ModuleLoader = {
   key: string;
+  path?: string;
   domains: SyncDomain[];
   load: (db: AppDb, user: PosUser) => Promise<unknown>;
 };
@@ -32,6 +36,9 @@ const MODULE_LOADERS: ModuleLoader[] = [
   { key: "sales", domains: ["sales", "customers", "settings"], load: (db) => loadSalesModule(db) },
   { key: "customers", domains: ["customers", "sales", "settings"], load: (db) => loadCustomersModule(db) },
   { key: "expenses", domains: ["expenses", "shifts", "sales", "settings"], load: (db, user) => loadExpensesModule(db, user.id) },
+  { key: "purchases", domains: ["purchases", "suppliers", "products", "settings"], load: (db) => loadPurchasesModule(db) },
+  { key: "dashboard", path: "/", domains: ["reports", "sales", "customers", "products", "expenses"], load: (db) => loadStoreKpis(db) },
+  { key: "reports", domains: ["reports", "sales", "customers", "products", "expenses"], load: (db) => loadStoreKpis(db) },
 ];
 
 const stillSignedIn = (user: PosUser) => readPosSession()?.user.id === user.id;
@@ -52,7 +59,7 @@ export async function pullModules(user: PosUser, domains: SyncDomain[] = ["all"]
     await refreshMirror(MIRRORED_TABLES);
   }
   const loaders = MODULE_LOADERS.filter(
-    (loader) => canAccessPath(user, `/${loader.key}`) && domainsOverlap(loader.domains, domains),
+    (loader) => canAccessPath(user, loader.path ?? `/${loader.key}`) && domainsOverlap(loader.domains, domains),
   );
   const results = await Promise.allSettled(
     loaders.map(async (loader) => {
@@ -92,6 +99,8 @@ export async function hydrateAfterSignIn(user: PosUser): Promise<LiveStoreSettin
     }),
     loadLiveShellState(db, user.id),
     pullModules(user),
+    // Remembered now so the first offline operation knows how it will be sent.
+    acceptsOnlySyncFunctions().catch((cause: unknown) => console.warn("sync support unknown", cause)),
   ]);
   const storeSettings = fresh ?? shell.storeSettings;
   if (shell.profile?.is_active && stillSignedIn(user)) {

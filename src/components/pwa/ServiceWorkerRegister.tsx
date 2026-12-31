@@ -3,8 +3,7 @@
 import { useEffect } from "react";
 import { usePathname } from "next/navigation";
 
-import { readPosSession } from "@/lib/auth/pos-session";
-import { canAccessPath } from "@/lib/auth/pos-user";
+import { restorePosSession } from "@/lib/auth/pos-session";
 import { SERVICE_WORKER_URL, isInstanceWorker } from "@/lib/instance";
 import { DASHBOARD_ROUTES } from "@/lib/navigation/routes";
 
@@ -28,12 +27,10 @@ async function warmAppShell(): Promise<void> {
     return;
   }
   const worker = await activeWorker();
-  const user = readPosSession()?.user;
+  const user = (await restorePosSession())?.user;
   if (user && (warmed?.user !== user.id || Date.now() - warmed.at > REWARM_MS)) {
     warmed = { user: user.id, at: Date.now() };
-    worker?.postMessage({ type: "CACHE_SHELLS", urls: DASHBOARD_ROUTES.filter((route) => canAccessPath(user, route)) });
-    // Charts load on demand, so fetch them while online.
-    await Promise.all([import("@/components/dashboard/RevenueChart"), import("@/components/dashboard/CategoryDonut")]);
+    worker?.postMessage({ type: "CACHE_SHELLS", urls: DASHBOARD_ROUTES });
   }
   // Files loaded before the worker took control bypassed its cache.
   const assets = performance
@@ -57,6 +54,8 @@ export function ServiceWorkerRegister() {
     navigator.serviceWorker
       .register(SERVICE_WORKER_URL, { scope: "/", updateViaCache: "none" })
       .catch((error: unknown) => console.warn("service worker registration failed", error));
+    // Asks the browser not to evict queued operations under storage pressure.
+    navigator.storage?.persist?.().catch((error: unknown) => console.warn("persistent storage unavailable", error));
     window.addEventListener("online", warm);
     return () => window.removeEventListener("online", warm);
   }, []);

@@ -1,10 +1,11 @@
 "use client";
 
-import dynamic from "next/dynamic";
-import Link from "next/link";
+import { AppLink as Link } from "@/components/layout/AppLink";
 import { useCallback, useState } from "react";
 import { ChevronLeft, Printer, ReceiptText, TrendingUp, Users, Wallet } from "lucide-react";
 
+import { CategoryDonut } from "@/components/dashboard/CategoryDonut";
+import { RevenueChart } from "@/components/dashboard/RevenueChart";
 import { Sparkline } from "@/components/dashboard/Sparkline";
 import { Icon } from "@/components/ui/Icon";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -13,22 +14,6 @@ import { loadStoreKpis, type StoreKpis } from "@/lib/data/reports";
 import { formatCurrency } from "@/lib/format";
 import { createClient } from "@/lib/supabase/client";
 import { useAppSync, useDomainSync } from "@/providers/AppSyncProvider";
-
-const RevenueChart = dynamic(
-  () =>
-    import("@/components/dashboard/RevenueChart").then((mod) => mod.RevenueChart),
-  {
-    loading: () => <div className="h-64 rounded-xl bg-zinc-100" />,
-  },
-);
-
-const CategoryDonut = dynamic(
-  () =>
-    import("@/components/dashboard/CategoryDonut").then((mod) => mod.CategoryDonut),
-  {
-    loading: () => <div className="mx-auto size-36 rounded-full bg-surface-raised" />,
-  },
-);
 
 function Panel({
   title,
@@ -46,7 +31,6 @@ function Panel({
         {href ? (
           <Link
             href={href}
-            prefetch={true}
             className="no-print inline-flex items-center gap-1 rounded-md text-sm text-zinc-500 transition-colors duration-150 hover:text-zinc-900"
           >
             عرض الكل

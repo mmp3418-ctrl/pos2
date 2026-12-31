@@ -4,7 +4,6 @@ import { InstantModule } from "@/components/layout/InstantModule";
 import { CustomersWorkspace } from "@/components/customers/CustomersWorkspace";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { loadCustomersModule } from "@/lib/data/customers";
-import { createClient } from "@/lib/supabase/client";
 import { useAppSync } from "@/providers/AppSyncProvider";
 
 export function CustomersInstantPage() {
@@ -18,7 +17,7 @@ export function CustomersInstantPage() {
     <InstantModule
       cacheKey="customers"
       title="العملاء والديون"
-      load={() => loadCustomersModule(createClient())}
+      load={(db) => loadCustomersModule(db)}
     >
       {(catalog) => (
         <CustomersWorkspace

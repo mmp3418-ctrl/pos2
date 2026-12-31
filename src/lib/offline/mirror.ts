@@ -61,7 +61,19 @@ function watchChanges(): void {
   });
 }
 
-class PullError extends Error {}
+class PullError extends Error {
+  readonly transient: boolean;
+  constructor(message: string, transient = true) {
+    super(message);
+    this.transient = transient;
+  }
+}
+
+const pullError = (table: string, response: RemoteResponse) =>
+  new PullError(`${table}: ${response.error?.code || response.error?.message}`, isTransient(response));
+
+// Without these the local copy cannot run the point of sale.
+const CORE_TABLES: readonly MirroredTable[] = ["products", "categories", "shifts", "sales", "sale_items"];
 
 async function fetchTable(table: MirroredTable): Promise<Row[] | null> {
   const { max, order } = LIMITS[table] ?? { max: 5000 };
@@ -77,7 +89,7 @@ async function fetchTable(table: MirroredTable): Promise<Row[] | null> {
       if (isMissingTable(response)) {
         return null;
       }
-      throw new PullError(`${table}: ${response.error.code || response.error.message}`);
+      throw pullError(table, response);
     }
     const page = response.data ?? [];
     rows.push(...page);
@@ -97,7 +109,7 @@ async function fetchChildren(table: MirroredTable, key: string, parents: string[
     for (let offset = 0; ; offset += PAGE) {
       const response = observe((await createSyncClient().from(table).select("*").in(key, ids).order("id").range(offset, offset + PAGE - 1).abortSignal(deadline())) as RemoteResponse<Row[]>);
       if (response.error) {
-        throw new PullError(`${table}: ${response.error.code || response.error.message}`);
+        throw pullError(table, response);
       }
       const page = response.data ?? [];
       rows.push(...page);
@@ -212,7 +224,7 @@ export function claimMirror(state: LocalState, owner: string): void {
   rebase(tables, Object.fromEntries(MIRRORED_TABLES.map((t) => [t, []])), state.queue.filter((i) => isUnsynced(i) && i.actor_id === owner), new Set());
   state.tables = tables;
   state.queue = state.queue.filter(isUnsynced);
-  state.meta = { ...state.meta, owner, pulled_at: null, read_at: {} };
+  state.meta = { ...state.meta, owner, pulled_at: null, local_only: false, read_at: {} };
 }
 
 async function pull(requested: MirroredTable[]): Promise<boolean> {
@@ -233,10 +245,22 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
     const fresh: Partial<Record<MirroredTable, Row[]>> = {};
     const columns: MirrorMeta["columns"] = {};
     const truncated = new Map<MirroredTable, boolean>();
+    const skipped: MirroredTable[] = [];
     const load = (list: MirroredTable[]) =>
       Promise.all(
         list.map(async (table) => {
-          const rows = await fetchTable(table);
+          let rows: Row[] | null;
+          try {
+            rows = await fetchTable(table);
+          } catch (error) {
+            // One table the database refuses must not keep the rest offline.
+            if (error instanceof PullError && !error.transient && !CORE_TABLES.includes(table)) {
+              console.warn("table skipped", error.message);
+              skipped.push(table);
+              return;
+            }
+            throw error;
+          }
           truncated.set(table, (rows?.length ?? 0) >= (LIMITS[table]?.max ?? 5000));
           fresh[table] = (rows ?? []).map((row) => normalizeRow(table, row));
           if (rows === null) {
@@ -249,6 +273,9 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
         }),
       );
     await load([...tables]);
+    if (Object.keys(fresh).length === 0) {
+      return false;
+    }
     if (columns.sale_refunds === null) {
       await load((["sales", "sale_items"] as MirroredTable[]).filter((t) => !fresh[t]));
     }
@@ -292,9 +319,9 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
       }
       rebase(state.tables, current, mine, confirmed, recorded);
       const capped = MIRRORED_TABLES.filter((t) => truncated.get(t) ?? state.meta.truncated?.includes(t));
-      state.meta = { ...state.meta, pulled_at: new Date().toISOString(), columns: { ...state.meta.columns, ...columns }, truncated: capped, read_at: readAt };
+      state.meta = { ...state.meta, pulled_at: new Date().toISOString(), local_only: false, columns: { ...state.meta.columns, ...columns }, truncated: capped, read_at: readAt };
     });
-    for (const table of Object.keys(fresh) as MirroredTable[]) {
+    for (const table of [...(Object.keys(fresh) as MirroredTable[]), ...skipped]) {
       if (!outdated.has(table)) {
         pulledAt.set(table, Date.now());
       }
@@ -364,7 +391,25 @@ export async function ensureMirror(): Promise<boolean> {
     if (meta.pulled_at) {
       return true;
     }
-    return !isBrowserOffline() && (await refreshMirror(MIRRORED_TABLES));
+    if (!isBrowserOffline() && (await refreshMirror(MIRRORED_TABLES))) {
+      return true;
+    }
+    return meta.local_only === true;
+  } catch (error) {
+    console.warn("local data unavailable", error);
+    return false;
+  }
+}
+
+/** Whether a copy of the database is already on this device. Never touches the network. */
+export async function hasMirror(): Promise<boolean> {
+  const owner = readPosSession()?.user.id;
+  if (!owner || !localStoreAvailable()) {
+    return false;
+  }
+  try {
+    const { meta } = await readState([]);
+    return meta.owner === owner && Boolean(meta.pulled_at || meta.local_only);
   } catch (error) {
     console.warn("local data unavailable", error);
     return false;

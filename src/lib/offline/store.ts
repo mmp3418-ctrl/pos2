@@ -10,6 +10,8 @@ const CHANNEL = instanceScoped("manzuma-sync-queue");
 export type MirrorMeta = {
   owner: string | null;
   pulled_at: string | null;
+  /** Operations were recorded here before any copy of the database arrived. */
+  local_only?: boolean;
   seq: number;
   /** Columns each table has in the database; null marks a missing table. */
   columns: Partial<Record<MirroredTable, string[] | null>>;

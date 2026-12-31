@@ -8,6 +8,7 @@ import { SettingsFeedback, SettingsSection } from "@/components/settings/Setting
 import { Icon } from "@/components/ui/Icon";
 import { HARDWARE_CHANGE_EVENT } from "@/lib/hardware/storage";
 import { kvGet, kvSet } from "@/lib/offline-db";
+import { isOnline } from "@/lib/offline/connectivity";
 import { countUnsynced } from "@/lib/offline/reconnect-sync";
 
 type HealthState = {
@@ -37,7 +38,7 @@ async function checkDevice(): Promise<DeviceState> {
   const probe = Date.now();
   const storage = (await kvSet("health.probe", probe)) && (await kvGet<number>("health.probe")) === probe;
   return {
-    online: navigator.onLine,
+    online: isOnline(),
     storage,
     secure: window.isSecureContext,
     unsynced: await countUnsynced().catch((cause: unknown) => {

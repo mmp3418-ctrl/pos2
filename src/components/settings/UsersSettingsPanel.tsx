@@ -25,6 +25,7 @@ import { afterSuccessfulMutation } from "@/lib/data/mutate";
 import { createPosUser, updatePosUser, type StoreUserRow } from "@/lib/data/pos-users";
 import { hasErrors, type FieldErrors } from "@/lib/setup/validation";
 import { createClient } from "@/lib/supabase/client";
+import { ensureOnline, isOnline } from "@/lib/offline/connectivity";
 import { readMirroredPosUsers, syncPosUsers } from "@/lib/sync/pos-users-sync";
 import { useDomainSync } from "@/providers/AppSyncProvider";
 import type { UserRole } from "@/types/database";
@@ -365,6 +366,12 @@ export function UsersSettingsPanel({ actorId }: { actorId: string }) {
   const [refreshing, setRefreshing] = useState(false);
 
   const refresh = useCallback(async () => {
+    if (!isOnline()) {
+      const saved = await readMirroredPosUsers();
+      if (saved.length > 0) {
+        setUsers((current) => current ?? saved);
+      }
+    }
     const result = await syncPosUsers(createClient());
     if (result.ok) {
       setUsers(result.users);
@@ -379,6 +386,7 @@ export function UsersSettingsPanel({ actorId }: { actorId: string }) {
   async function refreshNow() {
     setRefreshing(true);
     try {
+      await ensureOnline();
       await refresh();
     } finally {
       setRefreshing(false);

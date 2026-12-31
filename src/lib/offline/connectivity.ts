@@ -7,8 +7,10 @@ export type ConnectivityState = {
   checkedAt: number;
 };
 
+const PING_TIMEOUT_MS = 4000;
+
 let lastState: ConnectivityState = {
-  online: typeof navigator === "undefined" ? true : navigator.onLine,
+  online: typeof navigator === "undefined" ? true : navigator.onLine !== false,
   checkedAt: 0,
 };
 
@@ -30,6 +32,11 @@ export function isBrowserOffline(): boolean {
   return lastState.online === false;
 }
 
+/** Whether the database answered recently and the device has a network. */
+export function isOnline(): boolean {
+  return !isBrowserOffline();
+}
+
 /** Records what an ordinary request learned about the connection. */
 export function reportConnectivity(online: boolean): void {
   const changed = lastState.online !== online;
@@ -39,22 +46,33 @@ export function reportConnectivity(online: boolean): void {
   }
 }
 
-export async function pingSupabaseReachability(): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    lastState = { online: false, checkedAt: Date.now() };
+/** Calls `listener` whenever the connection is lost or comes back. */
+export function subscribeConnectivity(listener: () => void): () => void {
+  if (typeof window === "undefined") {
+    return () => undefined;
+  }
+  const events = [CONNECTIVITY_EVENT, "online", "offline"];
+  events.forEach((name) => window.addEventListener(name, listener));
+  return () => events.forEach((name) => window.removeEventListener(name, listener));
+}
+
+async function probe(): Promise<boolean> {
+  const settle = (online: boolean) => {
+    lastState = { online, checkedAt: Date.now() };
     notify();
-    return false;
+    return online;
+  };
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return settle(false);
   }
 
   const config = getSupabasePublicConfig();
   if (!config) {
-    lastState = { online: false, checkedAt: Date.now() };
-    notify();
-    return false;
+    return settle(false);
   }
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 4000);
+  const timer = setTimeout(() => controller.abort(), PING_TIMEOUT_MS);
 
   try {
     const response = await fetch(
@@ -69,15 +87,25 @@ export async function pingSupabaseReachability(): Promise<boolean> {
         cache: "no-store",
       },
     );
-    const online = response.status > 0 && response.status < 500;
-    lastState = { online, checkedAt: Date.now() };
-    notify();
-    return online;
+    return settle(response.status > 0 && response.status < 500);
   } catch {
-    lastState = { online: false, checkedAt: Date.now() };
-    notify();
-    return false;
+    return settle(false);
   } finally {
-    window.clearTimeout(timer);
+    clearTimeout(timer);
   }
+}
+
+let probing: Promise<boolean> | null = null;
+
+/** Asks the database directly. Checks made together share one request. */
+export function pingSupabaseReachability(): Promise<boolean> {
+  probing ??= probe().finally(() => {
+    probing = null;
+  });
+  return probing;
+}
+
+/** Confirms a doubtful connection before an action the user started. */
+export async function ensureOnline(): Promise<boolean> {
+  return isOnline() || pingSupabaseReachability();
 }

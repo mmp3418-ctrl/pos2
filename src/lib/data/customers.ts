@@ -37,6 +37,7 @@ export async function saveCustomer(
     input.customerId
       ? { kind: "customer_update", payload: { id: input.customerId, fields: { ...input.payload } } }
       : { kind: "customer_create", payload: { id, fields: { ...input.payload, is_active: input.payload.is_active ?? true } } },
+    { standalone: !input.customerId },
   );
   if (local) {
     return { error: local.error };

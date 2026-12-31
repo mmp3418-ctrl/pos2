@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useCallback, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { navigate } from "@/lib/navigation/client";
 import {
   Check,
   DatabaseBackup,
@@ -101,7 +101,6 @@ export function SettingsWorkspace({
   initial: LiveStoreSettings;
   initialTab?: string;
 }) {
-  const router = useRouter();
   const { profile } = useAppSync();
   const [tab, setTab] = useState<SettingsTab>(() => resolveSettingsTab(initialTab));
   const [shownTab, setShownTab] = useState(initialTab);
@@ -284,7 +283,7 @@ export function SettingsWorkspace({
               setTab(item.id);
               setError(null);
               setSuccess(null);
-              router.replace(settingsTabHref(item.id));
+              navigate(settingsTabHref(item.id), { replace: true });
             }}
             className={`inline-flex min-h-12 shrink-0 items-center gap-2.5 border-b-2 text-sm font-medium whitespace-nowrap transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-zinc-900/15 ${
               tab === item.id

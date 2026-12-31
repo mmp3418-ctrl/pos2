@@ -1,4 +1,4 @@
-import { writeModuleCache, writeShellCache } from "@/lib/cache/session-cache";
+import { readShellCache, writeModuleCache, writeShellCache } from "@/lib/cache/session-cache";
 import { loadLiveShellState } from "@/lib/data/session";
 import { completeSaleInstant } from "@/lib/data/pos";
 import { flushPendingSettings } from "@/lib/dual-write-settings";
@@ -154,7 +154,7 @@ async function refreshOfflineCatalogs(userId: string): Promise<void> {
       writeShellCache({
         storeSettings: latest.storeSettings,
         profile: latest.profile,
-        activeShift: latest.activeShift,
+        activeShift: latest.shiftKnown ? latest.activeShift : (readShellCache<{ activeShift?: unknown }>()?.activeShift ?? null),
       });
       writeModuleCache("settings", latest.storeSettings);
     }

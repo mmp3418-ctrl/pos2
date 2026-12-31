@@ -4,7 +4,6 @@ import { InstantModule } from "@/components/layout/InstantModule";
 import { ExpensesWorkspace } from "@/components/expenses/ExpensesWorkspace";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { loadExpensesModule } from "@/lib/data/expenses";
-import { createClient } from "@/lib/supabase/client";
 import { useAppSync } from "@/providers/AppSyncProvider";
 
 export function ExpensesInstantPage() {
@@ -18,7 +17,7 @@ export function ExpensesInstantPage() {
     <InstantModule
       cacheKey="expenses"
       title="المصروفات والورديات"
-      load={() => loadExpensesModule(createClient(), profile.id)}
+      load={(db) => loadExpensesModule(db, profile.id)}
     >
       {(catalog) => (
         <ExpensesWorkspace

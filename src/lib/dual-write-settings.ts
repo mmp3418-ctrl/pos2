@@ -12,6 +12,7 @@ import {
   type StoreSettingsUpdate,
 } from "@/lib/data/settings";
 import { instanceScoped } from "@/lib/instance";
+import { ensureOnline, isOnline } from "@/lib/offline/connectivity";
 import { forgetSettingsRow } from "@/lib/offline/reader";
 import { isTransient, type RemoteResponse } from "@/lib/offline/remote";
 import { fetchSettingsRow, settingsRowId } from "@/lib/settings/canonical-row";
@@ -183,7 +184,7 @@ const remoteSettings: SettingsRemote = {
     };
     // Sending the same values again is safe.
     let outcome = await call();
-    for (let attempt = 1; attempt < SYNC_ATTEMPTS && !outcome.ok && outcome.transient && navigator.onLine && !timedOut; attempt += 1) {
+    for (let attempt = 1; attempt < SYNC_ATTEMPTS && !outcome.ok && outcome.transient && isOnline() && !timedOut; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** (attempt - 1)));
       outcome = await call();
     }
@@ -368,6 +369,9 @@ export function saveStoreAndAdminDualWrite({
     };
 
     const [local] = await Promise.allSettled([writeLocal()]);
+    if (adminUser) {
+      await ensureOnline();
+    }
     const [db] = await Promise.allSettled([writeDatabase({ ...pending }, record)]);
     const adminPending = pendingAdmin !== null;
     if (patch.setup_completed === true && db.status === "fulfilled") {

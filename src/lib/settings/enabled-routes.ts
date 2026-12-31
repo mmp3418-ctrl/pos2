@@ -1,4 +1,5 @@
 import { instanceScoped } from "@/lib/instance";
+import { canonicalPath } from "@/lib/navigation/routes";
 
 export const TOGGLEABLE_ROUTES = [
   "/",
@@ -106,7 +107,8 @@ export function enabledRoutesOf(
   return routes ?? DEFAULT_ENABLED_ROUTES;
 }
 
-export function matchToggleableRoute(pathname: string): ToggleableRoute | null {
+export function matchToggleableRoute(requested: string): ToggleableRoute | null {
+  const pathname = canonicalPath(requested);
   if (pathname === "/") {
     return "/";
   }

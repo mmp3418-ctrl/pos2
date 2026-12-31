@@ -114,10 +114,13 @@ export async function saveExpense(
     notes: input.notes,
   };
 
-  const local = await submitOperation((id, at) => ({
-    kind: "expense_create",
-    payload: { id, shift_id: input.shiftId, category, amount: payload.amount, notes: input.notes, created_at: at },
-  }));
+  const local = await submitOperation(
+    (id, at) => ({
+      kind: "expense_create",
+      payload: { id, shift_id: input.shiftId, category, amount: payload.amount, notes: input.notes, created_at: at },
+    }),
+    { standalone: !input.shiftId },
+  );
   if (local) {
     return { error: local.error };
   }

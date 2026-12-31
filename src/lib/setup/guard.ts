@@ -1,7 +1,9 @@
 import { restorePosSession } from "@/lib/auth/pos-session";
 import { kvGet, readOfflineStoreSettings } from "@/lib/offline-db";
+import { isOnline } from "@/lib/offline/connectivity";
 import { hydrateLocalSettings } from "@/lib/settings/local-store";
-import { readRemoteConfigured } from "@/lib/setup/remote";
+import { isConfirmedEmpty, resolveStoreConfigured } from "@/lib/setup/access";
+import { readRemoteSetupState } from "@/lib/setup/remote";
 import { hydrateLocalSetupFlag, saveLocalSetupFlag } from "@/lib/setup/state";
 import { createClient } from "@/lib/supabase/client";
 
@@ -29,7 +31,11 @@ async function readCachedConfigured(): Promise<boolean | null> {
  * The copy on this device is used only when the database cannot answer.
  */
 export async function checkStoreConfigured(): Promise<{ configured: boolean | null; remote: boolean }> {
-  const remote = navigator.onLine ? await readRemoteConfigured(createClient()) : null;
+  const state = isOnline() ? await readRemoteSetupState(createClient()) : null;
+  let remote = state ? resolveStoreConfigured(state) : null;
+  if (remote === false && state && !isConfirmedEmpty(state) && (await restorePosSession())?.user.is_active) {
+    remote = null;
+  }
   if (remote !== null) {
     await saveLocalSetupFlag(remote);
     return { configured: remote, remote: true };
