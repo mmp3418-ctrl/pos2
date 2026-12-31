@@ -675,7 +675,51 @@ export type Database = {
         Returns: CompleteSaleResult;
       };
       create_sale_atomic: {
-        Args: { p_payload: Json };
+        Args:
+          | { p_payload: Json }
+          | {
+              p_customer_id: string | null;
+              p_discount: number | string;
+              p_idempotency_key: string;
+              p_invoice_number: string;
+              p_items: Json;
+              p_payment_method: string;
+              p_shift_id: string;
+              p_total: number | string;
+            };
+        Returns: Json;
+      };
+      cancel_sale_atomic: {
+        Args: { p_sale_id: string | null };
+        Returns: Json;
+      };
+      log_cash_drawer_open: {
+        Args: { p_shift_id: string | null };
+        Returns: Json;
+      };
+      upsert_shift_sync: {
+        Args:
+          | { p_shift: Json }
+          | {
+              p_client_sync_id: string;
+              p_closing_cash: number | string | null;
+              p_notes: string;
+              p_opened_by: string | null;
+              p_opening_cash: number | string;
+              p_status: string;
+            };
+        Returns: Json;
+      };
+      toggle_pinned_pos_item: {
+        Args: { p_instance_id: string; p_max_items?: number; p_product_id: string; p_user_id?: string | null };
+        Returns: Json;
+      };
+      reorder_pinned_pos_items: {
+        Args: { p_instance_id: string; p_product_ids: string[] };
+        Returns: Json;
+      };
+      reset_pos_operational_data: {
+        Args: Record<PropertyKey, never>;
         Returns: Json;
       };
       complete_sale_instant_keyed: {

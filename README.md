@@ -187,7 +187,7 @@ npm run dev
 - `complete_purchase` و`record_supplier_payment` و`close_shift` تنفّذ المشتريات والسداد وإغلاق الصندوق في معاملات واحدة بعد ترحيل 009.
 - الترحيل 018 يعمل على المخطط الكامل وعلى المخطط القديم. يضيف `setup_completed` و`business_activity` و`color_mode` و`tax_enabled` و`rounding_rule` و`low_stock_alert_enabled` و`receipt_copies` و`show_sku_on_receipt` إلى `store_settings`، وينقل القيم من الأعمدة البديلة `business_category` و`rounding_mode` و`show_barcode_on_receipt` إن وُجدت.
 - `document_store_snapshots` يحفظ هوية المتجر لكل مستند بمفتاح (`document_type`, `document_key`). تُسجَّل لقطات البيع والمرتجع والدفع بمشغّلات عند الإدخال، ويمنع مشغّل آخر تعديلها. الكتابة عبر `freeze_document_snapshot` فقط.
-- `get_setup_status` و`complete_store_setup` و`reset_system` تدير دورة الإعداد. `system_reset_log` يسجّل من نفّذ التصفير ومتى، ولا يُقرأ من التطبيق.
+- `get_setup_status` و`complete_store_setup` و`reset_system` تدير دورة الإعداد. إن غابت `reset_system` يستخدم التطبيق `reset_pos_operational_data`. `system_reset_log` يسجّل من نفّذ التصفير ومتى، ولا يُقرأ من التطبيق.
 - الترحيل 019 يضيف رمز جلسة صالحًا 30 يومًا إلى نتيجة `authenticate_pos_user`، ويحفظ بصمته في `pos_private.sessions`. يرسل التطبيق الرمز في الترويسة `x-pos-session`، وتحوّله الدالة `pos_pre_request` إلى `auth.uid()` ودور `authenticated` فتعمل سياسات RLS الحالية. يُنسخ كل مستخدم إلى `profiles` بالمعرّف نفسه. الدوال الموجودة مسبقًا تُنقل إلى `pos_private` وتُغلَّف بفحوص المدير. نفّذ 018 قبل 019.
 - القراءات والكتابات المشتركة تتم عبر `src/lib/data/`، وأي نجاح يصدر حدث مزامنة يحدّث الصفحات المفتوحة.
 
@@ -372,8 +372,8 @@ npm run dev
 - عامل الخدمة `public/sw.js` يخزّن عند التثبيت والتفعيل وبعد تسجيل الدخول `/login` وكل صفحات لوحة التحكم مع ملفات JavaScript وCSS والخطوط وما تحمّله من ملفات أخرى. إذا لم يرد الخادم خلال 4 ثوانٍ تُعرض الصفحة المحفوظة أو أي صفحة أخرى محفوظة، ثم يرسم التطبيق المسار المطلوب. يحتاج إلى HTTPS أو `localhost`. تُمسح الصفحات المحمية من الذاكرة عند تسجيل الخروج.
 - أسماء ذاكرة عامل الخدمة بالصيغة `<instanceKey>:manzuma-shell-v5` و`<instanceKey>:manzuma-static-v5` و`<instanceKey>:manzuma-media-v5`.
 - يشتق `src/lib/instance.ts` المفتاح `instanceKey` من `NEXT_PUBLIC_INSTANCE_ID` ومعرّف مشروع Supabase. يسبق المفتاح اسم IndexedDB ومفاتيح `localStorage` و`sessionStorage` وذاكرة عامل الخدمة وملفات تعريف الارتباط. يُسجَّل عامل الخدمة بالرابط `/sw.js?instance=<instanceKey>`. العامل المسجّل سابقًا بالرابط `/sw.js` يُستبدل فورًا بنسخة لا تخزّن شيئًا وتعيد تحميل الصفحات المفتوحة.
-- قاعدة IndexedDB باسم `<instanceKey>:manzuma-offline` (الإصدار 5، وكل مخزن فيها باسم `<instanceKey>:<store>`) تضم `store_settings` و`pos_users` و`products` و`categories` و`shifts` و`sales` و`sale_items` و`sale_refunds` و`sale_refund_items` و`customers` و`payments` و`expenses` و`stock_movements` و`suppliers` و`purchases` و`sync_queue`. تُملأ بعد الدخول وتتجدد عند القراءة المتصلة كل 30 ثانية على الأكثر، وتخص الحساب المسجّل وحده.
-- تقرأ الصفحات من النسخة المحلية عبر `readerFor`. كل كتابة تُطبَّق محليًا وتُضاف إلى `sync_queue` في معاملة واحدة عبر `submitOperation`. تُعرض بيانات الجهاز أولًا، وإذا تأخر التحديث من القاعدة أكثر من 3 ثوانٍ يكمل في الخلفية ثم يحدّث الشاشة. عند الاتصال ينتظر التطبيق رد القاعدة حتى 5 ثوانٍ، فإن رفضتها في أول إرسال أُلغي أثرها المحلي وظهر الخطأ.
+- قاعدة IndexedDB باسم `<instanceKey>:manzuma-offline` (الإصدار 6، وكل مخزن فيها باسم `<instanceKey>:<store>`) تضم `store_settings` و`pos_users` و`products` و`categories` و`shifts` و`sales` و`sale_items` و`sale_refunds` و`sale_refund_items` و`customers` و`payments` و`expenses` و`stock_movements` و`suppliers` و`purchases` و`sync_queue` و`sync_outbox`. تُملأ بعد الدخول وتتجدد عند القراءة المتصلة كل 30 ثانية على الأكثر، وتخص الحساب المسجّل وحده.
+- تقرأ الصفحات من النسخة المحلية عبر `readerFor`. كل كتابة تُطبَّق محليًا وتُضاف إلى `sync_queue` و`sync_outbox` في معاملة واحدة عبر `submitOperation`. تُعرض بيانات الجهاز أولًا، وإذا تأخر التحديث من القاعدة أكثر من 3 ثوانٍ يكمل في الخلفية ثم يحدّث الشاشة. عند الاتصال ينتظر التطبيق رد القاعدة حتى 5 ثوانٍ. رفض قواعد العمل في أول إرسال يلغي الأثر المحلي ويظهر الخطأ. غياب الدالة أو التباس التحميل أو انقطاع الشبكة يبقي العملية معلّقة ولا يمنع الكاشير.
 - `createGuardedFetch` في `src/lib/supabase/network.ts` يحدّد مهلة 6 ثوانٍ للقراءة و12 للكتابة و20 للمزامنة و30 لرفع الملفات و5 لطلبات الخادم. حين تكون `isOnline()` خاطئة تُرفض طلبات المتصفح فورًا، ويُفحص الاتصال كل 8 ثوانٍ حتى يعود.
 - إعدادات المتجر تُحفظ في IndexedDB بالمعرّف `default` وتُقرأ منه مباشرة أثناء الانقطاع.
 - يُرسل الطابور والإعدادات المعلّقة من الأقدم إلى الأحدث عند `online` و`visibilitychange` و`pageshow` والتركيز على النافذة وكل 20 ثانية، ومن تبويب واحد في كل مرة. الحالات: `pending` و`syncing` و`synced` و`failed` و`conflict`.
@@ -385,8 +385,8 @@ npm run dev
 | العملية | طريقة المزامنة بعد الترحيل 021 |
 | --- | --- |
 | إضافة منتج أو عميل أو مصروف | `upsert` على `client_sync_id`، مع فحص تكرار الباركود في الجهاز والقاعدة |
-| فتح وردية وإغلاقها | `upsert_shift_sync(p_client_sync_id, p_shift_id, p_status, p_opening_cash, p_closing_cash, p_notes, p_occurred_at)` وتعيد `{ shift_id, status }` |
-| البيع | `create_sale_atomic(p_payload)` إن وُجدت، وإلا `complete_sale_instant(p_idempotency_key, p_shift_id, p_discount, p_paid_amount, p_payment_method, p_items, p_customer_id, p_store_snapshot, p_occurred_at)` وتعيد بيانات الفاتورة |
+| فتح وردية وإغلاقها | `upsert_shift_sync(p_shift)` أولًا، ثم التوقيع الصريح `p_client_sync_id, p_closing_cash, p_notes, p_opened_by, p_opening_cash, p_status` |
+| البيع | `create_sale_atomic(p_payload)` أولًا، ثم التوقيع الصريح `p_customer_id, p_discount, p_idempotency_key, p_invoice_number, p_items, p_payment_method, p_shift_id, p_total`، وإلا الدوال القديمة |
 | المرتجع والتحصيل وتسوية المخزون | `sync_operation(p_key, p_kind, p_payload)` بالنوع `sale_refund` أو `customer_payment` أو `stock_adjust` |
 | إضافة مورد | `upsert` على `client_sync_id` |
 | الشراء وسداد المورد | `complete_purchase` و`record_supplier_payment`، أو `sync_operation` على المخطط المختصر |
@@ -417,7 +417,7 @@ npm run dev
 - مسح بيانات الموقع يدويًا أو إخلاء المتصفح لكل بيانات الموقع دفعة واحدة يحذف العمليات غير المتزامنة ونسخها معًا، فصدّر العمليات قبل ذلك. التطبيق المثبّت على iPhone له تخزين منفصل عن Safari.
 - Background Sync وPeriodic Sync متاحان في متصفحات Chromium فقط، والإعدادات المعلّقة تُرسل عند فتح التطبيق.
 - مفتاح منع التكرار للإعدادات يُحفظ ويُرسل، ومنع التكرار فيها يعتمد على أن كتابة القيم نفسها لا تغيّر شيئًا.
-- بعد الترقية إلى الإصدار 5 من التخزين المحلي لا تستطيع نسخة أقدم من التطبيق فتحه.
+- بعد الترقية إلى الإصدار 6 من التخزين المحلي لا تستطيع نسخة أقدم من التطبيق فتحه.
 - تغيير `NEXT_PUBLIC_INSTANCE_ID` أو مشروع Supabase يبدأ بتخزين محلي فارغ، فزامن العمليات المعلّقة قبله. بيانات النسخ الأخرى على العنوان نفسه لا تُقرأ ولا تُحذف.
 - إذا تعذّر استخدام IndexedDB يعمل التطبيق مع القاعدة مباشرة أثناء الاتصال، وتُحفظ العمليات المستقلة في النسخ الاحتياطية أثناء الانقطاع. قبل وصول أول نسخة من البيانات يقبل الطابور أثناء الانقطاع فتح الوردية وإضافة منتج أو عميل أو مصروف غير مرتبط بوردية فقط.
 

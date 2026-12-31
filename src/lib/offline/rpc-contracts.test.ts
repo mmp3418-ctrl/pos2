@@ -10,7 +10,7 @@ import { normalizeRow } from "@/lib/offline/normalize";
 import { normalizeProductFields, planOperation, type Operation, type OperationPayloads, type SyncItem } from "@/lib/offline/operations";
 import { drainQueue, rebase, recordedRoot, type Outcome } from "@/lib/offline/queue";
 import { isTransient } from "@/lib/offline/remote";
-import { compactShiftArgs, isBrokenFunction, rpcRejection, saleAnswer, salePayload, saleStatus, saleTotals, shiftAnswer } from "@/lib/offline/rpc-contracts";
+import { compactShiftArgs, isBrokenFunction, rpcRejection, saleAnswer, saleExplicitArgs, salePayload, saleStatus, saleTotals, shiftAnswer, shiftPayload } from "@/lib/offline/rpc-contracts";
 import { hasAtomicSale, sendOperation } from "@/lib/offline/sender";
 import { emptyTables, type Tables } from "@/lib/offline/tables";
 import { createClient } from "@/lib/supabase/client";
@@ -174,6 +174,8 @@ test("the sale payload carries its key and exact totals", () => {
   assert.equal(payload.total, payload.paid_amount);
   assert.equal(payload.cashier_id, "u1");
   assert.ok(!("cashier_id" in salePayload("key-1", sale("key-1"), null)));
+  assert.deepEqual(Object.keys(saleExplicitArgs("key-1", sale("key-1"))).sort(), ["p_customer_id", "p_discount", "p_idempotency_key", "p_invoice_number", "p_items", "p_payment_method", "p_shift_id", "p_total"]);
+  assert.deepEqual(Object.keys(shiftPayload({ id: "s1", clientSyncId: "s1", owner: "u1", status: "open", openingCash: "5" })), ["p_shift"]);
 });
 
 test("sale and shift answers are read in every shape", () => {
@@ -239,7 +241,7 @@ test("checkout retries after a lost connection and falls back from a broken func
 
   functions.create_sale_atomic.run = () => fail("42703", 'column "client_sync_id" does not exist');
   assert.equal(await hasAtomicSale(), false);
-  assert.deepEqual(await send(saleItem("key-1")), { status: "failed", error: "هذه العملية غير متاحة في قاعدة البيانات. يلزم تحديث قاعدة البيانات." });
+  assert.equal((await send(saleItem("key-1"))).status, "retry");
   functions.complete_sale_instant_keyed = {
     args: ["p_shift_id", "p_discount", "p_payment_method", "p_items", "p_customer_id", "p_idempotency_key"],
     run: () => ({ sale_id: "old", invoice_number: 7, total: 18, paid_amount: 18, status: "paid" }),
@@ -247,7 +249,20 @@ test("checkout retries after a lost connection and falls back from a broken func
   const fallback = await send(saleItem("key-1"));
   assert.equal(fallback.status === "synced" && fallback.result?.invoice_number, "7");
   delete functions.create_sale_atomic;
+  delete functions.complete_sale_instant_keyed;
   assert.equal(await hasAtomicSale(), false);
+  functions.create_sale_atomic = {
+    args: ["p_payload"],
+    run: () => fail("PGRST203", "Could not choose the best candidate function", 300),
+  };
+  assert.equal((await send(saleItem("key-9"))).status, "retry");
+  functions.create_sale_atomic = {
+    args: ["p_customer_id", "p_discount", "p_idempotency_key", "p_invoice_number", "p_items", "p_payment_method", "p_shift_id", "p_total"],
+    run: (a) => ({ sale_id: "explicit", invoice_number: "INV-2", subtotal: 20, discount: 2, total: a.p_total, paid_amount: a.p_total, remaining_amount: 0, status: "paid", payment_method: "cash" }),
+  };
+  const explicit = await send(saleItem("key-10"));
+  assert.equal(explicit.status, "synced");
+  assert.equal(calls.at(-1)?.args.p_idempotency_key, "key-10");
 });
 
 function compactShifts(rows: Fields[]) {

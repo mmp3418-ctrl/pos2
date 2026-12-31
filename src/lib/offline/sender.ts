@@ -3,8 +3,8 @@ import { adaptColumns } from "@/lib/offline/columns";
 import { remapItem } from "@/lib/offline/ids";
 import type { OperationPayloads, SyncItem } from "@/lib/offline/operations";
 import type { Outcome } from "@/lib/offline/queue";
-import { asFields, compactShiftArgs, confirmsWrite, isBrokenFunction, isDuplicateAnswer, rpcBody, rpcRejection, saleAnswer, salePayload, saleStatus, shiftAnswer } from "@/lib/offline/rpc-contracts";
-import { deadline, describeRemoteError, isMissingFunction, isTransient, mayHaveApplied, observe, type RemoteResponse } from "@/lib/offline/remote";
+import { asFields, compactShiftArgs, confirmsWrite, isBrokenFunction, isDuplicateAnswer, rpcBody, rpcRejection, saleAnswer, saleExplicitArgs, salePayload, saleStatus, shiftAnswer, shiftPayload } from "@/lib/offline/rpc-contracts";
+import { deadline, describeRemoteError, isTransient, isUnavailableRpc, mayHaveApplied, observe, type RemoteResponse } from "@/lib/offline/remote";
 import type { MirrorMeta } from "@/lib/offline/store";
 import type { MirroredTable } from "@/lib/offline/tables";
 import { createSyncClient } from "@/lib/supabase/client";
@@ -79,6 +79,8 @@ function confirmed(data: unknown): unknown {
   return data;
 }
 
+const canTryNext = (response: RemoteResponse) => isUnavailableRpc(response) || isBrokenFunction(response.error);
+
 /** Tries each signature in turn until the database knows one. */
 async function firstKnown(candidates: Array<[string, Fields, boolean]>): Promise<unknown> {
   let last: RemoteResponse | null = null;
@@ -87,9 +89,12 @@ async function firstKnown(candidates: Array<[string, Fields, boolean]>): Promise
     if (!last.error) {
       return accepted(last.data);
     }
-    if (!isMissingFunction(last)) {
+    if (!canTryNext(last)) {
       throw failure(last, keyed);
     }
+  }
+  if (last && (isUnavailableRpc(last) || isBrokenFunction(last.error))) {
+    throw new Stop({ status: "retry", error: RELOADING });
   }
   throw failure(last ?? { data: null, error: null, status: 404 });
 }
@@ -212,7 +217,7 @@ async function openShiftLegacy(p: OperationPayloads["shift_open"]): Promise<stri
   }
   if (open.length === 0) {
     const answer = await rpc("upsert_shift_sync", compactShiftArgs({ clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash }));
-    if (answer.error && !isMissingFunction(answer) && !isBrokenFunction(answer.error)) {
+    if (answer.error && !canTryNext(answer)) {
       throw failure(answer);
     }
     if (!answer.error) {
@@ -254,7 +259,7 @@ async function closeShiftLegacy(p: OperationPayloads["shift_close"], local: Fiel
       clientSyncId: shift.client_sync_id, owner: shift.opened_by, status: "closed",
       openingCash: shift.opening_cash, closingCash: p.closing_cash, notes: p.notes || shift.notes,
     }));
-    if (answer.error && !isMissingFunction(answer) && !isBrokenFunction(answer.error)) {
+    if (answer.error && !canTryNext(answer)) {
       throw failure(answer);
     }
     if (!answer.error) {
@@ -270,13 +275,13 @@ async function closeShiftLegacy(p: OperationPayloads["shift_close"], local: Fiel
       accepted(response.data);
       return;
     }
-    if (!isMissingFunction(response)) {
+    if (!isUnavailableRpc(response)) {
       throw failure(response);
     }
   }
   // Only the compact schema, which has no closing function, is written directly.
   if (!compact) {
-    throw failure({ data: null, error: { code: "PGRST202" }, status: 404 });
+    throw new Stop({ status: "retry", error: RELOADING });
   }
   const totals = Object.fromEntries(["expected_cash", "difference", "sales_total"].filter((key) => key in shift && local[key] != null).map((key) => [key, local[key]]));
   const response = await adaptive(
@@ -328,35 +333,44 @@ export async function hasAtomicSale(): Promise<boolean | null> {
   if (isTransient(response)) {
     return null;
   }
-  return !isMissingFunction(response) && !isBrokenFunction(response.error) && response.status !== 404 && response.error?.code !== "42501";
+  return !isUnavailableRpc(response) && !isBrokenFunction(response.error) && response.error?.code !== "42501";
 }
 
 async function recordSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null, full: boolean): Promise<unknown> {
   const base = { p_shift_id: p.shift_id, p_discount: p.discount, p_payment_method: p.payment_method, p_items: p.items, p_customer_id: p.customer_id };
-  const atomic = await rpc("create_sale_atomic", { p_payload: salePayload(key, p, actorId) });
-  if (!atomic.error) {
-    return confirmed(atomic.data);
-  }
-  if (full && isMissingFunction(atomic)) {
-    throw new Stop({ status: "retry", error: RELOADING });
-  }
-  // Recorded under this key by an earlier attempt.
-  if (atomic.error.code === "23505") {
-    const earlier = await recordedSale(key);
-    if (earlier) {
-      return { sale_id: earlier, duplicate: true };
+  const signatures: Fields[] = [{ p_payload: salePayload(key, p, actorId) }, saleExplicitArgs(key, p)];
+  let atomic: RemoteResponse | null = null;
+  for (const args of signatures) {
+    atomic = await rpc("create_sale_atomic", args);
+    if (!atomic.error) {
+      return confirmed(atomic.data);
+    }
+    if (atomic.error.code === "23505") {
+      const earlier = await recordedSale(key);
+      if (earlier) {
+        return { sale_id: earlier, duplicate: true };
+      }
+    }
+    if (!canTryNext(atomic)) {
+      throw failure(atomic);
     }
   }
-  // A raised error rolls the whole sale back, so the next function may try.
-  if (!isMissingFunction(atomic) && !isBrokenFunction(atomic.error)) {
-    throw failure(atomic);
+  if (full && atomic && isUnavailableRpc(atomic)) {
+    throw new Stop({ status: "retry", error: RELOADING });
   }
-  return firstKnown([
-    ["complete_sale_instant", { ...base, p_idempotency_key: key, p_paid_amount: p.paid_amount, p_store_snapshot: p.store_snapshot, p_occurred_at: p.created_at }, true],
-    ["complete_sale_instant_keyed", { ...base, p_idempotency_key: key }, true],
-    ["complete_sale_instant", base, false],
-    ["complete_sale", { ...base, p_paid_amount: p.paid_amount }, false],
-  ]);
+  try {
+    return await firstKnown([
+      ["complete_sale_instant", { ...base, p_idempotency_key: key, p_paid_amount: p.paid_amount, p_store_snapshot: p.store_snapshot, p_occurred_at: p.created_at }, true],
+      ["complete_sale_instant_keyed", { ...base, p_idempotency_key: key }, true],
+      ["complete_sale_instant", base, false],
+      ["complete_sale", { ...base, p_paid_amount: p.paid_amount }, false],
+    ]);
+  } catch (error) {
+    if (error instanceof Stop && error.outcome.status === "failed") {
+      throw new Stop({ status: "retry", error: RELOADING });
+    }
+    throw error;
+  }
 }
 
 async function completeSale(key: string, p: OperationPayloads["sale_complete"], actorId: string | null, repeated: boolean, full: boolean): Promise<Fields> {
@@ -405,7 +419,7 @@ async function keyedOperation(key: string, kind: string, payload: Fields, legacy
   if (!response.error) {
     return rpcBody(confirmed(response.data));
   }
-  if (!isMissingFunction(response)) {
+  if (!isUnavailableRpc(response)) {
     throw failure(response);
   }
   return rpcBody(await firstKnown(await legacy()));
@@ -429,7 +443,7 @@ async function dispatchFull(item: SyncItem): Promise<Sent> {
   const response = await rpc("sync_operation", { p_key: key, p_kind: item.kind, p_payload: { ...item.payload, idempotency_key: key, client_sync_id: item.client_sync_id || key } });
   if (response.error) {
     // The function was there moments ago; the schema cache is likely reloading.
-    if (isMissingFunction(response)) {
+    if (isUnavailableRpc(response)) {
       throw new Stop({ status: "retry", error: RELOADING });
     }
     const table = CREATES[item.kind];
@@ -493,8 +507,10 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
     }
     case "shift_open": {
       const p = item.payload;
-      const response = await rpc("upsert_shift_sync", { p_client_sync_id: p.id, p_shift_id: p.id, p_status: "open", p_opening_cash: p.opening_cash, p_occurred_at: p.opened_at });
-      if (response.error && !isMissingFunction(response)) {
+      const response = await rpc("upsert_shift_sync", shiftPayload({
+        id: p.id, clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash, openedAt: p.opened_at,
+      }));
+      if (response.error && !canTryNext(response)) {
         throw failure(response);
       }
       if (full) {
@@ -508,12 +524,12 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
     }
     case "shift_close": {
       const p = item.payload;
-      const response = await rpc("upsert_shift_sync", {
-        p_client_sync_id: p.client_sync_id, p_shift_id: p.id, p_status: "closed", p_opening_cash: p.opening_cash,
-        p_closing_cash: p.closing_cash, p_notes: p.notes, p_occurred_at: p.closed_at,
-      });
+      const response = await rpc("upsert_shift_sync", shiftPayload({
+        id: p.id, clientSyncId: p.client_sync_id, owner: p.user_id, status: "closed",
+        openingCash: p.opening_cash, closingCash: p.closing_cash, notes: p.notes, closedAt: p.closed_at,
+      }));
       if (response.error) {
-        if (!isMissingFunction(response)) {
+        if (!canTryNext(response)) {
           throw failure(response);
         }
         if (full) {

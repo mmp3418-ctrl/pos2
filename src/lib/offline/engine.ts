@@ -9,7 +9,8 @@ import { applyEffect, revertEffect } from "@/lib/offline/effects";
 import { claimMirror, ensureMirror, invalidateMirror, refreshMirror, remapIds } from "@/lib/offline/mirror";
 import { OPERATION_MUTATION, OperationRejected, normalizeProductFields, planOperation, type Operation, type SyncItem } from "@/lib/offline/operations";
 import { drainQueue, isFailed, isUnsynced, withDependents, type Outcome } from "@/lib/offline/queue";
-import { deadline, isMissingFunction, isTransient, observe, type RemoteResponse } from "@/lib/offline/remote";
+import { flushOutbox } from "@/lib/offline/outbox";
+import { deadline, isTransient, isUnavailableRpc, observe, type RemoteResponse } from "@/lib/offline/remote";
 import { UNKEYED_KINDS, hasAtomicSale, sendOperation } from "@/lib/offline/sender";
 import { localStoreAvailable, mutateState, readBackupQueue, readQueue, readState, stashOperation, type LocalState } from "@/lib/offline/store";
 import { MIRRORED_TABLES, emptyTables, type MirroredTable } from "@/lib/offline/tables";
@@ -94,7 +95,7 @@ async function probeSupport(): Promise<Support | null> {
   if (response.error && (response.error.code === "28000" || response.status === 401)) {
     return null;
   }
-  const keyed = !isMissingFunction(response) && response.status !== 404;
+  const keyed = !isUnavailableRpc(response);
   const keyedSales = keyed || (await hasAtomicSale());
   if (keyedSales === null) {
     return null;
@@ -151,14 +152,15 @@ export async function sendStandalone(item: SyncItem): Promise<Outcome> {
 async function flushOnce(force: boolean): Promise<{ synced: number; interrupted: boolean }> {
   const user = readPosSession()?.user;
   const queue = await readQueue();
+  if (isBrowserOffline()) {
+    return { synced: 0, interrupted: true };
+  }
+  void flushOutbox();
   if (!user || !queue.some((i) => isUnsynced(i) && !isFailed(i))) {
     return { synced: 0, interrupted: false };
   }
   const support = await detectSupport();
   const { full } = support;
-  if (isBrowserOffline()) {
-    return { synced: 0, interrupted: true };
-  }
   let ids = { ...(await readState([])).meta.ids };
   const done: SyncItem[] = [];
 

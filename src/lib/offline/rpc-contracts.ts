@@ -1,5 +1,5 @@
 import { decimal, fixed, lineTotal } from "@/lib/offline/amounts";
-import type { OperationPayloads } from "@/lib/offline/operations";
+import { localInvoiceNumber, type OperationPayloads } from "@/lib/offline/operations";
 
 type Fields = Record<string, unknown>;
 type SalePayload = OperationPayloads["sale_complete"];
@@ -71,7 +71,7 @@ export function saleTotals(p: Pick<SalePayload, "items" | "discount">) {
   return { items, subtotal: decimal(subtotal), discount: decimal(discount), total: decimal(subtotal - discount) };
 }
 
-/** The argument of create_sale_atomic. */
+/** Preferred create_sale_atomic overload: one jsonb payload. */
 export function salePayload(key: string, p: SalePayload, actorId: string | null): Fields {
   const totals = saleTotals(p);
   return {
@@ -87,6 +87,52 @@ export function salePayload(key: string, p: SalePayload, actorId: string | null)
     payment_method: p.payment_method,
     store_snapshot: p.store_snapshot,
     created_at: p.created_at,
+  };
+}
+
+/**
+ * Explicit create_sale_atomic overload. Names only this signature so PostgREST
+ * cannot confuse it with the jsonb overload.
+ */
+export function saleExplicitArgs(key: string, p: SalePayload): Fields {
+  const totals = saleTotals(p);
+  return {
+    p_customer_id: p.customer_id,
+    p_discount: totals.discount,
+    p_idempotency_key: key,
+    p_invoice_number: localInvoiceNumber(p.id),
+    p_items: totals.items.map(({ product_id, qty, unit_price, total }) => ({ product_id, qty, unit_price, total })),
+    p_payment_method: p.payment_method,
+    p_shift_id: p.shift_id,
+    p_total: totals.total,
+  };
+}
+
+/** Preferred upsert_shift_sync overload: one jsonb shift. */
+export function shiftPayload(input: {
+  id: string;
+  clientSyncId: string;
+  owner: string | null;
+  status: "open" | "closed";
+  openingCash: unknown;
+  closingCash?: unknown;
+  notes?: unknown;
+  openedAt?: string;
+  closedAt?: string;
+}): Fields {
+  return {
+    p_shift: {
+      id: input.id,
+      client_sync_id: input.clientSyncId,
+      opened_by: input.owner,
+      cashier_id: input.owner,
+      status: input.status,
+      opening_cash: decimal(fixed(input.openingCash)),
+      closing_cash: input.status === "closed" ? decimal(fixed(input.closingCash)) : null,
+      notes: typeof input.notes === "string" ? input.notes : "",
+      ...(input.openedAt ? { opened_at: input.openedAt } : {}),
+      ...(input.closedAt ? { closed_at: input.closedAt } : {}),
+    },
   };
 }
 

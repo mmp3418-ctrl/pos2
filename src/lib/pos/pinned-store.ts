@@ -1,7 +1,9 @@
-import { instanceScoped } from "@/lib/instance";
+import { readPosSession } from "@/lib/auth/pos-session";
+import { instanceKey, instanceScoped } from "@/lib/instance";
 import { isOnline, subscribeConnectivity } from "@/lib/offline/connectivity";
-import { deadline, isMissingFunction, isTransient, observe, type RemoteResponse } from "@/lib/offline/remote";
-import { normalizePinned, samePinned, type PinnedRef } from "@/lib/pos/pinned-items";
+import { isBrokenFunction } from "@/lib/offline/rpc-contracts";
+import { deadline, isTransient, isUnavailableRpc, observe, type RemoteResponse } from "@/lib/offline/remote";
+import { PINNED_LIMIT, normalizePinned, samePinned, type PinnedRef } from "@/lib/pos/pinned-items";
 import { createSyncClient } from "@/lib/supabase/client";
 
 export type PinnedSync = "loading" | "synced" | "pending" | "local" | "error";
@@ -13,7 +15,7 @@ export type PinnedState = {
   localOnly: boolean;
 };
 
-type Stored = { v: 1; refs: PinnedRef[]; dirty: boolean; updated_at: string };
+type Stored = { v: 1; refs: PinnedRef[]; synced_refs: PinnedRef[]; dirty: boolean; updated_at: string };
 
 // Instance-scoped, so pos1, pos1_demo and pos2 never read each other's pins.
 const STORAGE_KEY = instanceScoped("manzuma.pinned-pos.v1");
@@ -36,7 +38,14 @@ function readStored(): Stored | null {
     if (!value || value.v !== 1) {
       return null;
     }
-    return { v: 1, refs: normalizePinned(value.refs), dirty: value.dirty === true, updated_at: typeof value.updated_at === "string" ? value.updated_at : "" };
+    const refs = normalizePinned(value.refs);
+    return {
+      v: 1,
+      refs,
+      synced_refs: normalizePinned(value.synced_refs ?? (value.dirty ? [] : refs)),
+      dirty: value.dirty === true,
+      updated_at: typeof value.updated_at === "string" ? value.updated_at : "",
+    };
   } catch (error) {
     console.warn("pinned items could not be read", error);
     return null;
@@ -49,7 +58,7 @@ function publish(next: PinnedState): void {
 }
 
 function persist(refs: PinnedRef[], dirty: boolean): void {
-  stored = { v: 1, refs, dirty, updated_at: new Date().toISOString() };
+  stored = { v: 1, refs, synced_refs: dirty ? (stored?.synced_refs ?? []) : refs, dirty, updated_at: new Date().toISOString() };
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
   } catch (error) {
@@ -61,7 +70,34 @@ function persist(refs: PinnedRef[], dirty: boolean): void {
 
 /** The database lacks the functions, or this deployment's role cannot call them. Pins stay local. */
 function unavailable(response: RemoteResponse): boolean {
-  return isMissingFunction(response) || response.error?.code === "42501" || response.status === 401 || response.status === 403;
+  return isUnavailableRpc(response) || isBrokenFunction(response.error) || response.error?.code === "42501" || response.status === 401 || response.status === 403;
+}
+
+function pinnedIds(refs: readonly PinnedRef[]): string[] {
+  return refs.map((ref) => ref.product_id);
+}
+
+/** Live POS2 writes one pin at a time, then stores the order. */
+async function savePinnedRemote(refs: readonly PinnedRef[], previous: readonly PinnedRef[]): Promise<RemoteResponse> {
+  const userId = readPosSession()?.user.id ?? null;
+  const next = new Set(pinnedIds(refs));
+  const before = new Set(pinnedIds(previous));
+  for (const productId of [...before].filter((id) => !next.has(id)).concat([...next].filter((id) => !before.has(id)))) {
+    const toggled = await rpc("toggle_pinned_pos_item", {
+      p_instance_id: instanceKey,
+      p_max_items: PINNED_LIMIT,
+      p_product_id: productId,
+      p_user_id: userId,
+    });
+    if (toggled.error) {
+      return toggled;
+    }
+    const body = toggled.data && typeof toggled.data === "object" ? (toggled.data as { ok?: unknown; error?: unknown }) : null;
+    if (body?.ok === false) {
+      return { ...toggled, error: { code: "P0001", message: typeof body.error === "string" ? body.error : "تعذر حفظ المثبتات." } };
+    }
+  }
+  return rpc("reorder_pinned_pos_items", { p_instance_id: instanceKey, p_product_ids: pinnedIds(refs) });
 }
 
 function rpc(name: string, args?: Record<string, unknown>): Promise<RemoteResponse> {
@@ -76,13 +112,13 @@ async function synchronize(): Promise<void> {
   try {
     if (stored?.dirty) {
       const sent = stored.refs;
-      const saved = await rpc("save_pinned_pos_items", { p_items: sent });
+      const saved = await savePinnedRemote(sent, stored.synced_refs);
       if (saved.error) {
-        if (unavailable(saved)) {
-          publish({ ...state, sync: "local", localOnly: true });
+        if (unavailable(saved) || isTransient(saved)) {
+          publish({ ...state, sync: unavailable(saved) ? "local" : "pending", localOnly: unavailable(saved) });
           return;
         }
-        publish({ ...state, sync: isTransient(saved) ? "pending" : "error" });
+        publish({ ...state, sync: "error" });
         return;
       }
       // A change made while saving stays pending for the next run.
@@ -96,7 +132,8 @@ async function synchronize(): Promise<void> {
     }
     const listed = await rpc("list_pinned_pos_items");
     if (listed.error) {
-      publish({ ...state, sync: unavailable(listed) ? "local" : "error", localOnly: unavailable(listed) });
+      // POS2 has toggle and reorder, and no list function. The local list stays authoritative.
+      publish({ ...state, sync: unavailable(listed) ? "synced" : "error", localOnly: unavailable(listed) });
       return;
     }
     const remote = normalizePinned(listed.data);

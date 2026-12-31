@@ -68,7 +68,7 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 
 // Outside the "mirror." prefix, which signing out clears.
 const MARK_KEY = "durable.queue";
-const ALL = [OFFLINE_STORES.kv, OFFLINE_STORES.syncQueue, ...MIRRORED_TABLES];
+const ALL = [OFFLINE_STORES.kv, OFFLINE_STORES.syncQueue, OFFLINE_STORES.syncOutbox, ...MIRRORED_TABLES];
 // Saving an operation waits this long for the slower backup copies.
 const BACKUP_WAIT_MS = 800;
 
@@ -234,6 +234,7 @@ async function commit<T>(change: (state: LocalState, mark: QueueMark) => T): Pro
       }
     });
     const queue = tx.objectStore(OFFLINE_STORES.syncQueue);
+    const outbox = tx.objectStore(OFFLINE_STORES.syncOutbox);
     const gone: string[] = [];
     state.queue = state.queue.map((item) => {
       const prior = queueBefore.get(item.id);
@@ -243,12 +244,18 @@ async function commit<T>(change: (state: LocalState, mark: QueueMark) => T): Pro
       }
       const next = withSyncKeys(item);
       queue.put(next);
+      if (next.status === "synced") {
+        outbox.delete(next.id);
+      } else {
+        outbox.put({ id: next.id, kind: next.kind, payload: next.payload, status: "pending", created_at: next.created_at, source: "sync_queue" });
+      }
       queueChanged = true;
       if (next.status === "synced") gone.push(next.id);
       return next;
     });
     for (const id of queueBefore.keys()) {
       queue.delete(id);
+      outbox.delete(id);
       queueChanged = true;
       gone.push(id);
     }

@@ -3,7 +3,7 @@ import { clearReplicas } from "@/lib/offline/durable/replicas";
 import { MIRRORED_TABLES } from "@/lib/offline/tables";
 
 const DB_NAME = instanceScoped("manzuma-offline");
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 // Some browsers never answer an open request; callers must not wait forever.
 const OPEN_TIMEOUT_MS = 8000;
 export const LOCAL_SETTINGS_ID = "default";
@@ -17,6 +17,7 @@ export const OFFLINE_STORES = {
   heldCarts: "held_carts",
   offlineSalesQueue: "offline_sales_queue",
   syncQueue: "sync_queue",
+  syncOutbox: "sync_outbox",
 } as const;
 
 export type OfflineHeldCartRecord = {

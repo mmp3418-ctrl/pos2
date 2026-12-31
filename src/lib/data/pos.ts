@@ -3,7 +3,7 @@ import { afterSuccessfulMutation } from "@/lib/data/mutate";
 import { readPosSession } from "@/lib/auth/pos-session";
 import { submitOperation } from "@/lib/offline/engine";
 import { localInvoiceNumber } from "@/lib/offline/operations";
-import { isBrokenFunction, rpcRejection, saleAnswer, salePayload, saleStatus, saleTotals } from "@/lib/offline/rpc-contracts";
+import { isBrokenFunction, rpcRejection, saleAnswer, saleExplicitArgs, salePayload, saleStatus, saleTotals } from "@/lib/offline/rpc-contracts";
 import { readerFor } from "@/lib/offline/reader";
 import { loadPosCatalog as readPosCatalog } from "@/lib/pos/catalog";
 import { getSaleErrorMessage } from "@/lib/pos/errors";
@@ -104,7 +104,7 @@ export async function completeSale(
 
 function isMissingRpc(error: { code?: string; message?: string }, name: string): boolean {
   if (error.code) {
-    return error.code === "PGRST202";
+    return error.code === "PGRST202" || error.code === "PGRST203";
   }
   return Boolean(error.message?.includes(name));
 }
@@ -144,13 +144,25 @@ async function completeSaleAtomic(
     store_snapshot: snapshot ? { ...snapshot } : null,
     created_at: new Date().toISOString(),
   };
-  const { data, error } = await db.rpc("create_sale_atomic", {
-    p_payload: salePayload(key, payload, readPosSession()?.user.id ?? null) as Json,
-  });
+  const attempts = [
+    { p_payload: salePayload(key, payload, readPosSession()?.user.id ?? null) as Json },
+    saleExplicitArgs(key, payload),
+  ];
+  let data: unknown = null;
+  let error: { code?: string; message?: string } | null = null;
+  for (const attempt of attempts) {
+    const response = await db.rpc("create_sale_atomic", attempt as { p_payload: Json });
+    data = response.data;
+    error = response.error;
+    if (!error) {
+      break;
+    }
+    if (!isMissingRpc(error, "create_sale_atomic") && !isBrokenFunction(error)) {
+      return { data: null, error: getSaleErrorMessage(error) };
+    }
+  }
   if (error) {
-    return isMissingRpc(error, "create_sale_atomic") || isBrokenFunction(error)
-      ? null
-      : { data: null, error: getSaleErrorMessage(error) };
+    return null;
   }
   const rejection = rpcRejection(data, "تعذر إتمام البيع. حاول مرة أخرى.");
   if (rejection) {

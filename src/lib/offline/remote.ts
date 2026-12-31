@@ -42,6 +42,16 @@ export function isMissingFunction({ error }: RemoteResponse): boolean {
   return error?.code === "PGRST202";
 }
 
+/** PostgREST cannot choose between overloaded signatures. */
+export function isAmbiguousOverload({ error, status }: RemoteResponse): boolean {
+  return error?.code === "PGRST203" || status === 300;
+}
+
+/** The named RPC cannot be called as sent: missing, or ambiguous among overloads. */
+export function isUnavailableRpc(response: RemoteResponse): boolean {
+  return isMissingFunction(response) || isAmbiguousOverload(response) || response.status === 404;
+}
+
 export function isMissingTable({ error }: RemoteResponse): boolean {
   return error?.code === "PGRST205" || error?.code === "42P01";
 }
@@ -78,6 +88,7 @@ export function describeRemoteError(error: RemoteError | null, fallback: string)
     case "42703":
     case "42883":
     case "PGRST202":
+    case "PGRST203":
       return "هذه العملية غير متاحة في قاعدة البيانات. يلزم تحديث قاعدة البيانات.";
     default:
       return fallback;

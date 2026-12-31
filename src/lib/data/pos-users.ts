@@ -32,6 +32,7 @@ export function isMissingFunction(error: RpcError | null): boolean {
   return Boolean(
     error &&
       (error.code === "PGRST202" ||
+        error.code === "PGRST203" ||
         error.code === "42883" ||
         error.message?.includes("Could not find the function")),
   );

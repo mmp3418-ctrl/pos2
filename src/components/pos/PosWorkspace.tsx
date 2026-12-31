@@ -31,7 +31,8 @@ import { isOnline } from "@/lib/offline/connectivity";
 import { newId } from "@/lib/offline/engine";
 import { snapshotFromStore } from "@/lib/data/invoice-snapshot";
 import { playBarcodeBeep, unlockBarcodeAudio } from "@/lib/pos/barcode-beep";
-import { isNetworkCheckoutFailure } from "@/lib/pos/checkout-network";
+import { isQueueableCheckoutFailure } from "@/lib/pos/checkout-network";
+import { logCashDrawerOpen } from "@/lib/offline/outbox";
 import { resolveDiscountMinor, type DiscountMode } from "@/lib/pos/discount";
 import { enqueueOfflineSale } from "@/lib/pos/offline-queue";
 import {
@@ -162,12 +163,10 @@ export function PosWorkspace({
   const [reprintLast, setReprintLast] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
   const [pinnedEditorOpen, setPinnedEditorOpen] = useState(false);
+  const [pinNotice, setPinNotice] = useState<string | null>(null);
   const pinned = usePinnedItems();
   const [splitOpen, setSplitOpen] = useState(false);
   const [hardwareMessage, setHardwareMessage] = useState<string | null>(null);
-  const [pinnedEditorOpen, setPinnedEditorOpen] = useState(false);
-  const [pinNotice, setPinNotice] = useState<string | null>(null);
-  const pinned = usePinnedItems();
   const checkoutLock = useRef(false);
   // Retrying the same cart after an unclear failure reuses its key.
   const checkoutAttempt = useRef<{ cart: string; key: string } | null>(null);
@@ -457,6 +456,7 @@ export function PosWorkspace({
     void openCashDrawer().then((result) => {
       setHardwareMessage(result.message);
     });
+    void logCashDrawerOpen(shift?.id ?? null);
   }
 
   useEffect(() => {
@@ -654,7 +654,7 @@ export function PosWorkspace({
         ));
 
       if (error || !sale) {
-        if (!local && isNetworkCheckoutFailure(error)) {
+        if (isQueueableCheckoutFailure(error)) {
           await queueLocalSale(error);
           return;
         }
@@ -696,7 +696,7 @@ export function PosWorkspace({
         checkoutFailure instanceof Error
           ? checkoutFailure.message
           : "تعذر إتمام البيع. حاول مرة أخرى.";
-      if (isNetworkCheckoutFailure(message)) {
+      if (isQueueableCheckoutFailure(message)) {
         await queueLocalSale(message);
         return;
       }
@@ -938,16 +938,6 @@ export function PosWorkspace({
       ) : null}
 
       <PinnedEditor open={pinnedEditorOpen} products={products} onClose={() => setPinnedEditorOpen(false)} />
-
-      <PinnedEditor
-        open={pinnedEditorOpen}
-        products={products}
-        items={pinned.items}
-        notice={pinned.notice}
-        onClose={() => setPinnedEditorOpen(false)}
-        onToggle={pinned.toggle}
-        onMove={pinned.move}
-      />
 
       <SplitBillSheet
         key={splitOpen ? `split-${totals.totalMinor}` : "split-closed"}

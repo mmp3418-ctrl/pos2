@@ -86,18 +86,30 @@ export async function requestSystemReset(
   if (!(await ensureOnline())) {
     return { ok: false, error: "تصفير المنظومة يحتاج اتصالًا بالإنترنت." };
   }
-  const { error } = await createClient()
+  const client = createClient();
+  const { error } = await client
     .rpc("reset_system", { p_confirmation: RESET_CONFIRMATION, p_keep_profiles: keepProfiles })
     .abortSignal(AbortSignal.timeout(60_000));
   if (!error) {
     return { ok: true };
   }
   if (isMissingFunction(error)) {
-    return {
-      ok: false,
-      error: "دالة التصفير غير مثبتة في قاعدة البيانات. نفّذ الترحيل 018.",
-      code: "migration_missing",
-    };
+    const compact = await client.rpc("reset_pos_operational_data").abortSignal(AbortSignal.timeout(60_000));
+    if (!compact.error) {
+      return { ok: true };
+    }
+    if (isMissingFunction(compact.error)) {
+      return {
+        ok: false,
+        error: "دالة التصفير غير مثبتة في قاعدة البيانات. نفّذ الترحيل 018.",
+        code: "migration_missing",
+      };
+    }
+    if (!compact.error.code) {
+      throw new Error("reset request interrupted");
+    }
+    console.warn("reset_pos_operational_data failed", compact.error.code);
+    return { ok: false, error: "تعذر تصفير قاعدة البيانات ولم يُحذف أي شيء." };
   }
   if (!error.code) {
     throw new Error("reset request interrupted");
