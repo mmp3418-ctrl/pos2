@@ -33,9 +33,12 @@ export function SessionLockOverlay({ username }: { username: string }) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
+  if (locked && minutes <= 0) {
+    setLocked(false);
+  }
+
   useEffect(() => {
     if (minutes <= 0) {
-      setLocked(false);
       return;
     }
 

@@ -55,6 +55,7 @@ import { createClient, createSyncClient } from "@/lib/supabase/client";
 import { domainsOverlap, emitSyncEvent, subscribeSync } from "@/lib/sync/bus";
 import { tableToDomains, type SyncDomain } from "@/lib/sync/domains";
 import { pullModules } from "@/lib/sync/hydrate";
+import { serialRefresh } from "@/lib/sync/serial";
 
 type AppSyncContextValue = {
   storeSettings: LiveStoreSettings;
@@ -71,7 +72,8 @@ const AppSyncContext = createContext<AppSyncContextValue | null>(null);
 const REALTIME_GROUPS: ReadonlyArray<readonly string[]> = [
   ["store_settings", "products", "sales"],
   ["categories", "customers", "shifts", "expenses"],
-  ["profiles", "suppliers", "purchases", "payments"],
+  ["suppliers", "purchases", "payments"],
+  ["profiles"],
   ["sale_items"],
   ["stock_movements"],
   ["pos_users"],
@@ -188,7 +190,7 @@ export function AppSyncProvider({
     }
   }, [router]);
 
-  const refreshShell = useCallback(async () => {
+  const loadShell = useCallback(async () => {
     if (!profile.id) {
       return;
     }
@@ -229,15 +231,21 @@ export function AppSyncProvider({
     }
   }, [profile.id]);
 
+  const refreshShell = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    refreshShell.current = serialRefresh(loadShell);
+  }, [loadShell]);
+
   const scheduleShellRefresh = useCallback(() => {
     if (refreshTimer.current) {
       window.clearTimeout(refreshTimer.current);
     }
 
     refreshTimer.current = window.setTimeout(() => {
-      void refreshShell();
+      void refreshShell.current();
     }, 250);
-  }, [refreshShell]);
+  }, []);
 
   useEffect(() => {
     // The initial values can come from a cache written before this page opened.
@@ -308,6 +316,18 @@ export function AppSyncProvider({
 
     let generation = 0;
 
+    // Changes made while a channel was down are never delivered.
+    function onSubscribed(seen: { lost: boolean }, status: string) {
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        seen.lost = true;
+      } else if (status === "SUBSCRIBED" && seen.lost) {
+        seen.lost = false;
+        forgetSettingsRow();
+        pendingDomains.add("all");
+        queueRealtime("");
+      }
+    }
+
     function attachChannels() {
       const stamp = Date.now();
       const mine = ++generation;
@@ -325,6 +345,7 @@ export function AppSyncProvider({
             attachTableChannels(stamp);
             return;
           }
+          const seen = { lost: false };
           channels = [
             supabase
               .channel(`app-sync-signals-${stamp}`)
@@ -333,6 +354,7 @@ export function AppSyncProvider({
                 queueRealtime(typeof table === "string" ? table : "");
               })
               .subscribe((status) => {
+                onSubscribed(seen, status);
                 if (status === "SUBSCRIBED") {
                   flushSettings();
                 }
@@ -353,7 +375,9 @@ export function AppSyncProvider({
             },
           );
         }
+        const seen = { lost: false };
         return channel.subscribe((status) => {
+          onSubscribed(seen, status);
           if (status === "SUBSCRIBED" && index === 0) {
             flushSettings();
           }
@@ -451,13 +475,22 @@ export function useDomainSync(
 
   useEffect(() => {
     const watched = domainKey.split("|") as SyncDomain[];
+    let active = true;
+    const refetch = serialRefresh(
+      () => (active ? refetchRef.current() : undefined),
+      (cause) => console.warn("refreshing page data failed", cause),
+    );
 
-    void refetchRef.current();
+    void refetch();
 
-    return subscribeSync((incoming) => {
+    const stop = subscribeSync((incoming) => {
       if (domainsOverlap(watched, incoming)) {
-        void refetchRef.current();
+        void refetch();
       }
     });
+    return () => {
+      active = false;
+      stop();
+    };
   }, [domainKey]);
 }

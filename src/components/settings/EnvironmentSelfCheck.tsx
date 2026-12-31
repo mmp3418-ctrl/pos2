@@ -59,6 +59,10 @@ async function checkServer(): Promise<HealthState> {
   return body;
 }
 
+function checkAll() {
+  return Promise.allSettled([checkServer(), checkDevice()]);
+}
+
 export function EnvironmentSelfCheck() {
   const [health, setHealth] = useState<HealthState | null>(null);
   const [device, setDevice] = useState<DeviceState | null>(null);
@@ -66,10 +70,7 @@ export function EnvironmentSelfCheck() {
   const [pending, setPending] = useState(true);
   const printMode = useSyncExternalStore(subscribePrintMode, defaultPrintFormat, () => "thermal");
 
-  const run = useCallback(async () => {
-    setPending(true);
-    setError(null);
-    const [server, local] = await Promise.allSettled([checkServer(), checkDevice()]);
+  const show = useCallback(([server, local]: Awaited<ReturnType<typeof checkAll>>) => {
     setDevice(local.status === "fulfilled" ? local.value : null);
     if (server.status === "fulfilled") {
       setHealth(server.value);
@@ -81,9 +82,15 @@ export function EnvironmentSelfCheck() {
     setPending(false);
   }, []);
 
+  function run() {
+    setPending(true);
+    setError(null);
+    void checkAll().then(show);
+  }
+
   useEffect(() => {
-    void run();
-  }, [run]);
+    void checkAll().then(show);
+  }, [show]);
 
   const describe = (ready: boolean | undefined, fallback = "غير متاح", ok = "جاهز") =>
     pending ? "جارٍ الفحص..." : ready === undefined ? "—" : ready ? ok : fallback;
@@ -109,7 +116,7 @@ export function EnvironmentSelfCheck() {
       title="الفحص الذاتي للبيئة"
       flush
       action={
-        <button type="button" disabled={pending} onClick={() => void run()} className="btn-secondary">
+        <button type="button" disabled={pending} onClick={run} className="btn-secondary">
           <Icon icon={RefreshCw} />
           {pending ? "جارٍ الفحص..." : "إعادة الفحص"}
         </button>

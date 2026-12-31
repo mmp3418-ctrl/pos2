@@ -97,12 +97,17 @@ test("clearing storage keeps other deployments' entries", () => {
 function loadWorker(path: string, existing: string[]) {
   const names = new Set(existing);
   const handlers = new Map<string, (event: unknown) => void>();
+  const calls: string[] = [];
   const href = new URL(path, "https://pos.example").href;
   vm.runInNewContext(readFileSync("public/sw.js", "utf8"), {
     URL,
     self: {
       location: { href, origin: "https://pos.example" },
-      clients: { claim: async () => undefined },
+      skipWaiting: async () => void calls.push("skipWaiting"),
+      clients: {
+        claim: async () => void calls.push("claim"),
+        matchAll: async () => [{ url: "/pos", navigate: async (url: string) => void calls.push(url) }],
+      },
       addEventListener: (type: string, handler: (event: unknown) => void) => handlers.set(type, handler),
     },
     caches: {
@@ -119,7 +124,7 @@ function loadWorker(path: string, existing: string[]) {
     handlers.get(type)?.({ data, waitUntil: (work: Promise<unknown>) => (pending = work) });
     await pending;
   };
-  return { names, handlers, dispatch };
+  return { names, handlers, dispatch, calls };
 }
 
 test("service worker only uses and prunes this instance's caches", async () => {
@@ -134,7 +139,13 @@ test("service worker only uses and prunes this instance's caches", async () => {
   assert.deepEqual([...worker.names], [...foreign, instanceScoped("manzuma-shell-v4")]);
 });
 
-test("service worker without a valid key stays passive", () => {
-  assert.equal(loadWorker("/sw.js", []).handlers.size, 0);
-  assert.equal(loadWorker("/sw.js?instance=a:b", []).handlers.size, 0);
+test("service worker without a valid key replaces the old one and serves nothing", async () => {
+  for (const path of ["/sw.js", "/sw.js?instance=a:b"]) {
+    const worker = loadWorker(path, ["manzuma-shell-v3"]);
+    assert.deepEqual([...worker.handlers.keys()], ["install", "activate"]);
+    await worker.dispatch("install");
+    await worker.dispatch("activate");
+    assert.deepEqual(worker.calls, ["skipWaiting", "claim", "/pos"]);
+    assert.deepEqual([...worker.names], ["manzuma-shell-v3"]);
+  }
 });

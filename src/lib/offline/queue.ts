@@ -41,7 +41,8 @@ function needs(item: SyncItem): string[] {
 
 export type Outcome =
   | { status: "synced"; result?: Record<string, unknown> | null }
-  | { status: "retry"; error: string; uncertain?: boolean }
+  /** `final` ends this run without further attempts. */
+  | { status: "retry"; error: string; uncertain?: boolean; final?: boolean }
   | { status: "failed" | "conflict"; error: string; uncertain?: boolean };
 
 export type DrainHandlers = {
@@ -91,7 +92,7 @@ export async function drainQueue(items: SyncItem[], handlers: DrainHandlers): Pr
       }
       item = { ...item, attempts: item.attempts + 1 };
       outcome = await handlers.send(item);
-      if (outcome.status !== "retry" || outcome.uncertain) {
+      if (outcome.status !== "retry" || outcome.uncertain || outcome.final) {
         break;
       }
     }
@@ -110,22 +111,52 @@ export async function drainQueue(items: SyncItem[], handlers: DrainHandlers): Pr
   return { synced, interrupted: false };
 }
 
+// Operations the database records in one transaction, under a key it stores.
+const ATOMIC_ROOT: Partial<Record<SyncItem["kind"], MirroredTable>> = {
+  sale_complete: "sales",
+  customer_payment: "payments",
+  purchase_complete: "purchases",
+  sale_refund: "sale_refunds",
+};
+
+export const rootTable = (item: SyncItem): MirroredTable | undefined => ATOMIC_ROOT[item.kind];
+
+/** The database row an atomic operation produced, when `rows` already holds it. */
+export function recordedRoot(item: SyncItem, rows: readonly Row[]): Row | undefined {
+  const table = rootTable(item);
+  const root = table && item.effects.find((e) => e.table === table && e.insert);
+  if (!root) {
+    return undefined;
+  }
+  return rows.find((row) => row.id === root.id || row.id === item.id || row.idempotency_key === item.id || row.client_sync_id === item.id);
+}
+
 /**
  * Replaces tables with database rows and reapplies operations the database
- * had not confirmed when those rows were read.
+ * had not confirmed when those rows were read. `recorded` names operations
+ * whose result the rows already contain.
  */
 export function rebase(
   tables: Tables,
   fresh: Partial<Record<MirroredTable, Row[]>>,
   items: SyncItem[],
   confirmedBefore: ReadonlySet<string>,
+  recorded: ReadonlySet<string> = new Set(),
 ): void {
   const names = Object.keys(fresh) as MirroredTable[];
+  const applied = new Set(recorded);
+  for (const item of items) {
+    const table = rootTable(item);
+    const rows = table ? fresh[table] : undefined;
+    if (rows && !confirmedBefore.has(item.id) && recordedRoot(item, rows)) {
+      applied.add(item.id);
+    }
+  }
   for (const name of names) {
     tables[name] = new Map((fresh[name] ?? []).map((row) => [row.id, row]));
   }
   for (const item of inOrder(items)) {
-    if (confirmedBefore.has(item.id)) {
+    if (confirmedBefore.has(item.id) || applied.has(item.id)) {
       continue;
     }
     for (const effect of item.effects) {

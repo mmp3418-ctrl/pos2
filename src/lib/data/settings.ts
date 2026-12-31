@@ -14,7 +14,7 @@ import {
   readSetting,
   settingsColumn,
 } from "@/lib/settings/local-store";
-import { settingsTime } from "@/lib/settings/reconcile";
+import { guardSettingsPatch, settingsTime } from "@/lib/settings/reconcile";
 import { normalizeCurrencyCode } from "@/lib/settings/currency";
 import {
   DEFAULT_STORE_OPTIONS,
@@ -206,7 +206,7 @@ export async function loadSavedSettings(): Promise<LiveStoreSettings | null> {
   const record = stored && !isAbandonedSetup(stored) ? stored : null;
   if (cached?.store_name && !cached.uninitialized) {
     const newer = record && (settingsTime(record.updated_at) ?? 0) > (settingsTime(cached.updated_at) ?? 0);
-    const edits = record ? { ...(newer ? record.settings : {}), ...localSettingsOverlay(cached, record) } : {};
+    const edits = record ? { ...(newer ? guardSettingsPatch(record.settings, cached) : {}), ...localSettingsOverlay(cached, record) } : {};
     return withSettingsDefaults({
       ...cached,
       ...edits,

@@ -11,6 +11,7 @@ import {
   type LiveStoreSettings,
   type StoreSettingsUpdate,
 } from "@/lib/data/settings";
+import { instanceScoped } from "@/lib/instance";
 import { forgetSettingsRow } from "@/lib/offline/reader";
 import { isTransient, type RemoteResponse } from "@/lib/offline/remote";
 import { fetchSettingsRow, settingsRowId } from "@/lib/settings/canonical-row";
@@ -18,12 +19,13 @@ import { settingsSnapshot } from "@/lib/settings/columns";
 import {
   hydrateLocalSettings,
   isAbandonedSetup,
+  readLocalSettings,
   writeLocalSettings,
   type LocalSessionSnapshot,
   type LocalSettingsRecord,
   type SettingsPatch,
 } from "@/lib/settings/local-store";
-import { guardSettingsPatch, nextSettingsTime, reconcileSettings } from "@/lib/settings/reconcile";
+import { guardSettingsPatch, nextSettingsTime, reconcileSettings, sameSetting, settingsTime } from "@/lib/settings/reconcile";
 import { writeRemoteSettings, type SettingsRemote, type SettingsWriteResult, type WriteOutcome } from "@/lib/settings/remote-write";
 import { describeSettingsError } from "@/lib/settings/write-errors";
 import { markLocalSetupFlag } from "@/lib/setup/state";
@@ -35,6 +37,7 @@ import type { Json } from "@/types/database";
 export const DUAL_WRITE_SUCCESS = "تم الحفظ في الجهاز وقاعدة البيانات بنجاح";
 export const DUAL_WRITE_RETRY_MS = 30_000;
 const RPC_TIMEOUT_MS = 15_000;
+const SYNC_ATTEMPTS = 3;
 
 export type DualWriteAdmin = { username: string; password: string; full_name: string };
 
@@ -75,10 +78,30 @@ function envelopeError(data: unknown): string {
   return describeSettingsError(body?.error ?? body?.message);
 }
 
-// Saves and retries run one at a time so an older write cannot land last.
+const LOCK = instanceScoped("manzuma-settings-sync");
+
+// Saves and retries run one at a time, across tabs, so an older write cannot land last.
 let queue: Promise<unknown> = Promise.resolve();
 function enqueue<T>(task: () => Promise<T>): Promise<T> {
-  const run = queue.then(task, task);
+  const locked = async (): Promise<T> => {
+    if (typeof navigator === "undefined" || !navigator.locks) {
+      return task();
+    }
+    let granted = false;
+    try {
+      return (await navigator.locks.request(LOCK, () => {
+        granted = true;
+        return task();
+      })) as T;
+    } catch (cause) {
+      if (granted) {
+        throw cause;
+      }
+      console.warn("settings lock unavailable", cause);
+      return task();
+    }
+  };
+  const run = queue.then(locked, locked);
   queue = run.catch(() => undefined);
   return run;
 }
@@ -141,18 +164,30 @@ const remoteSettings: SettingsRemote = {
     return result.error ? null : result.data;
   },
   async sync(payload) {
-    const response = await createClient()
-      .rpc("upsert_store_settings_sync", { p_payload: payload as Json })
-      .abortSignal(deadline());
-    if (response.error) {
-      return failure(response);
+    let timedOut = false;
+    const call = async (): Promise<WriteOutcome> => {
+      const signal = deadline();
+      const response = await createClient()
+        .rpc("upsert_store_settings_sync", { p_payload: payload as Json })
+        .abortSignal(signal);
+      timedOut = signal.aborted;
+      if (response.error) {
+        return failure(response);
+      }
+      const data = response.data;
+      const body = asRecord(Array.isArray(data) ? data[0] : data);
+      if (data === false || body?.ok === false || body?.success === false || (body?.error && body.ok !== true)) {
+        return { ok: false, error: envelopeError(body ?? data) };
+      }
+      return { ok: true };
+    };
+    // Sending the same values again is safe.
+    let outcome = await call();
+    for (let attempt = 1; attempt < SYNC_ATTEMPTS && !outcome.ok && outcome.transient && navigator.onLine && !timedOut; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** (attempt - 1)));
+      outcome = await call();
     }
-    const data = response.data;
-    const body = asRecord(Array.isArray(data) ? data[0] : data);
-    if (data === false || body?.ok === false || body?.success === false || (body?.error && body.ok !== true)) {
-      return { ok: false, error: envelopeError(body ?? data) };
-    }
-    return { ok: true };
+    return outcome;
   },
   async update(row, columns) {
     const values = "updated_at" in row ? { ...columns, updated_at: nextSettingsTime(row.updated_at) } : columns;
@@ -234,8 +269,22 @@ function refreshCaches(patch: SettingsPatch): void {
 
 const remoteTime = (row: SettingsPatch | null) => (typeof row?.updated_at === "string" ? row.updated_at : null);
 
+/** Changes another tab queued after `record` was read. */
+function queuedSince(record: LocalSettingsRecord): SettingsPatch {
+  const latest = readLocalSettings();
+  if (!latest?.pending_db_sync || (settingsTime(latest.updated_at) ?? 0) <= (settingsTime(record.updated_at) ?? 0)) {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries(latest.pending).filter(([key, value]) => !(key in record.pending) || !sameSetting(key, value, record.pending[key])),
+  );
+}
+
 async function settle(saved: LocalSettingsRecord, dbError: string | null, written?: SettingsWriteResult): Promise<void> {
   const record = withUploadedLogo(saved);
+  const later = queuedSince(record);
+  const pending = { ...(dbError === null ? {} : record.pending), ...later };
+  const hasLater = Object.keys(later).length > 0;
   const row = written?.row ?? null;
   const retained = { ...record.retained };
   if (written) {
@@ -249,13 +298,13 @@ async function settle(saved: LocalSettingsRecord, dbError: string | null, writte
   try {
     await writeLocalSettings({
       ...record,
-      settings: row ? { ...record.settings, ...settingsSnapshot(row), ...kept } : record.settings,
-      pending: dbError === null ? {} : record.pending,
+      settings: { ...record.settings, ...(row ? { ...settingsSnapshot(row), ...kept } : {}), ...later },
+      pending,
       setup_completed: record.setup_completed || row?.setup_completed === true || (dbError === null && record.pending.setup_completed === true),
-      pending_db_sync: dbError !== null,
+      pending_db_sync: dbError !== null || hasLater,
       db_error: dbError,
       session: sessionSnapshot() ?? record.session,
-      updated_at: syncedAt ?? record.updated_at,
+      updated_at: hasLater ? nextSettingsTime(syncedAt, record.updated_at) : (syncedAt ?? record.updated_at),
       remote_updated_at: syncedAt ?? record.remote_updated_at ?? null,
       retained,
     });

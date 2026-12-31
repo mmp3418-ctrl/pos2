@@ -12,6 +12,23 @@ function on(type, handler) {
     self.addEventListener(type, handler);
   }
 }
+// Versions before instance isolation registered /sw.js without a key. Their
+// replacement must take over at once, or the old worker keeps serving its pages.
+if (!INSTANCE_KEY) {
+  self.addEventListener("install", () => self.skipWaiting());
+  self.addEventListener("activate", (event) => {
+    event.waitUntil(
+      (async () => {
+        await self.clients.claim();
+        const pages = await self.clients.matchAll({ type: "window" });
+        // Not awaited: a navigation waits for activation to finish.
+        for (const page of pages) {
+          page.navigate(page.url).catch((error) => console.warn("page not reloaded", error));
+        }
+      })(),
+    );
+  });
+}
 const CACHES = [SHELL_CACHE, STATIC_CACHE, MEDIA_CACHE];
 const NAVIGATION_TIMEOUT_MS = 6000;
 // A stalled request must not hold back every later page.

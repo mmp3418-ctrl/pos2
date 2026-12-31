@@ -2,7 +2,7 @@ import { readPosSession } from "@/lib/auth/pos-session";
 import { isBrowserOffline } from "@/lib/offline/connectivity";
 import { deriveRefunds, normalizeRow } from "@/lib/offline/normalize";
 import type { SyncItem } from "@/lib/offline/operations";
-import { isUnsynced, rebase } from "@/lib/offline/queue";
+import { isUnsynced, rebase, recordedRoot, rootTable } from "@/lib/offline/queue";
 import { deadline, isMissingTable, isTransient, observe, type RemoteResponse } from "@/lib/offline/remote";
 import { localStoreAvailable, mutateState, readState, type LocalState, type MirrorMeta } from "@/lib/offline/store";
 import { MIRRORED_TABLES, emptyTables, type MirroredTable, type Row } from "@/lib/offline/tables";
@@ -165,6 +165,44 @@ export function remapItem(item: SyncItem, ids: Record<string, string>): SyncItem
   return { ...item, payload: remapIds(item.payload, ids), creates: remapIds(item.creates, ids), refs: remapIds(item.refs, ids), effects: remapIds(item.effects, ids) } as SyncItem;
 }
 
+/**
+ * Operations sent earlier whose result the database already holds although
+ * their confirmation has not arrived. Their root row is looked up when its
+ * table is not part of this read.
+ */
+async function recordedOperations(items: SyncItem[], fresh: Partial<Record<MirroredTable, Row[]>>): Promise<Set<string>> {
+  const recorded = new Set<string>();
+  const missing = new Map<MirroredTable, SyncItem[]>();
+  for (const item of items) {
+    const table = rootTable(item);
+    if (!table || fresh[table] || (isUnsynced(item) && item.attempts === 0)) {
+      continue;
+    }
+    if (item.effects.some((e) => fresh[e.table])) {
+      missing.set(table, [...(missing.get(table) ?? []), item]);
+    }
+  }
+  for (const [table, group] of missing) {
+    const ids = group.slice(0, PARENTS_PER_REQUEST).flatMap((item) => item.effects.filter((e) => e.table === table && e.insert).map((e) => e.id));
+    if (ids.length === 0) {
+      continue;
+    }
+    const response = observe((await createSyncClient().from(table).select("*").in("id", ids).abortSignal(deadline())) as RemoteResponse<Row[]>);
+    if (response.error) {
+      if (isTransient(response)) {
+        throw new PullError(`${table}: ${response.error.code || response.error.message}`);
+      }
+      continue;
+    }
+    for (const item of group) {
+      if (recordedRoot(item, response.data ?? [])) {
+        recorded.add(item.id);
+      }
+    }
+  }
+  return recorded;
+}
+
 /** Drops another account's copy. Unsynced operations stay queued for their author. */
 export function claimMirror(state: LocalState, owner: string): void {
   if (state.meta.owner === owner) {
@@ -174,7 +212,7 @@ export function claimMirror(state: LocalState, owner: string): void {
   rebase(tables, Object.fromEntries(MIRRORED_TABLES.map((t) => [t, []])), state.queue.filter((i) => isUnsynced(i) && i.actor_id === owner), new Set());
   state.tables = tables;
   state.queue = state.queue.filter(isUnsynced);
-  state.meta = { ...state.meta, owner, pulled_at: null };
+  state.meta = { ...state.meta, owner, pulled_at: null, read_at: {} };
 }
 
 async function pull(requested: MirroredTable[]): Promise<boolean> {
@@ -183,6 +221,7 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
     return false;
   }
   try {
+    const startedAt = Date.now();
     const before = await readState([]);
     const confirmed = new Set(before.queue.filter((i) => !isUnsynced(i)).map((i) => i.id));
     const tables = new Set(requested);
@@ -230,6 +269,8 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
       fresh.sale_refund_items = built.refundItems;
     }
     await attachSnapshots(fresh);
+    const unconfirmed = before.queue.filter((i) => !confirmed.has(i.id)).map((i) => remapItem(i, before.meta.ids));
+    const recorded = await recordedOperations(unconfirmed, fresh);
     if (readPosSession()?.user.id !== owner) {
       return false;
     }
@@ -238,9 +279,20 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
       claimMirror(state, owner);
       const admin = readPosSession()?.user.role === "admin";
       const mine = state.queue.filter((i) => admin || i.actor_id === owner).map((i) => remapItem(i, state.meta.ids));
-      rebase(state.tables, fresh, mine, confirmed);
+      const readAt = { ...state.meta.read_at };
+      const current = { ...fresh };
+      for (const table of Object.keys(current) as MirroredTable[]) {
+        // Another tab has already stored a later read of this table.
+        const stored = readAt[table] ?? 0;
+        if (stored > startedAt && stored <= Date.now()) {
+          delete current[table];
+        } else {
+          readAt[table] = startedAt;
+        }
+      }
+      rebase(state.tables, current, mine, confirmed, recorded);
       const capped = MIRRORED_TABLES.filter((t) => truncated.get(t) ?? state.meta.truncated?.includes(t));
-      state.meta = { ...state.meta, pulled_at: new Date().toISOString(), columns: { ...state.meta.columns, ...columns }, truncated: capped };
+      state.meta = { ...state.meta, pulled_at: new Date().toISOString(), columns: { ...state.meta.columns, ...columns }, truncated: capped, read_at: readAt };
     });
     for (const table of Object.keys(fresh) as MirroredTable[]) {
       if (!outdated.has(table)) {

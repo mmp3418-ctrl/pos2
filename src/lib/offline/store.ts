@@ -17,6 +17,10 @@ export type MirrorMeta = {
   ids: Record<string, string>;
   /** Tables with more rows in the database than this device keeps. */
   truncated?: MirroredTable[];
+  /** When the read behind each table's copy started, shared across tabs. */
+  read_at?: Partial<Record<MirroredTable, number>>;
+  /** Whether sales reach a function that deduplicates them. */
+  keyed_sales?: boolean;
   /** Whether migration 021 is installed. */
   keyed?: boolean;
   /** Whether sync_operation accepts every kind of operation. */

@@ -41,6 +41,9 @@ async function cacheModule(key: string, value: unknown): Promise<void> {
   await idbSet(`module.${key}`, value);
 }
 
+const started = new Map<string, number>();
+const stored = new Map<string, number>();
+
 /** Refreshes the cached copy of every module the user may open. Returns the keys that failed. */
 export async function pullModules(user: PosUser, domains: SyncDomain[] = ["all"]): Promise<string[]> {
   const db = createClient();
@@ -53,8 +56,12 @@ export async function pullModules(user: PosUser, domains: SyncDomain[] = ["all"]
   );
   const results = await Promise.allSettled(
     loaders.map(async (loader) => {
+      const ticket = (started.get(loader.key) ?? 0) + 1;
+      started.set(loader.key, ticket);
       const data = await loader.load(db, user);
-      if (stillSignedIn(user)) {
+      // A later load that finished first holds newer data.
+      if (stillSignedIn(user) && ticket > (stored.get(loader.key) ?? 0)) {
+        stored.set(loader.key, ticket);
         await cacheModule(loader.key, data);
       }
     }),
