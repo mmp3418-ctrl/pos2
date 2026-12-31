@@ -45,7 +45,6 @@ type CartPanelProps = {
   checkoutPending: boolean;
   error: string | null;
   priceWarning: string | null;
-  stockByProductId: Record<string, number>;
   hasLastReceipt: boolean;
   onIncrease: (productId: string) => void;
   onDecrease: (productId: string) => void;
@@ -89,7 +88,6 @@ export function CartPanel({
   checkoutPending,
   error,
   priceWarning,
-  stockByProductId,
   hasLastReceipt,
   onIncrease,
   onDecrease,
@@ -195,9 +193,7 @@ export function CartPanel({
                   <span className="min-w-8 text-center tabular-nums font-medium">{item.qty}</span>
                   <button
                     type="button"
-                    disabled={
-                      actionsDisabled || item.qty >= (stockByProductId[item.product_id] ?? 0)
-                    }
+                    disabled={actionsDisabled}
                     onClick={() => onIncrease(item.product_id)}
                     aria-label={`زيادة كمية ${item.name}`}
                     className={STEP_BUTTON}

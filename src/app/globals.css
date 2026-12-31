@@ -936,9 +936,15 @@ svg.lucide {
 
 .thermal-receipt.print-doc {
   --doc-line: #000000;
-  --doc-muted: #222222;
+  --doc-muted: #111111;
   color: #000000;
   font-size: 12px;
+  font-weight: 600;
+}
+
+.thermal-receipt .doc-muted,
+.thermal-receipt .doc-code {
+  color: #111111;
 }
 
 .thermal-receipt .doc-header {
@@ -972,7 +978,7 @@ svg.lucide {
 }
 
 .thermal-receipt td {
-  border-bottom: 1px dashed #9aa0aa;
+  border-bottom: 1px dashed #000000;
 }
 
 .thermal-receipt :is(th, td) {
@@ -1221,6 +1227,8 @@ svg.lucide {
     max-width: 72mm;
     margin: 0 auto;
     padding: 0;
+    color: #000000;
+    font-weight: 600;
   }
 
   .large-invoice {
@@ -1298,21 +1306,28 @@ svg.lucide {
   }
 
   .barcode-label {
-    width: 72mm;
-    max-width: 72mm;
-    margin: 0 auto 6mm;
-    padding: 2mm 0 4mm;
-    border-bottom: 1px dashed #000000;
+    width: 48mm;
+    max-width: 48mm;
+    min-height: 28mm;
+    margin: 0 auto;
+    padding: 1mm;
     color: #000000;
     background: #ffffff;
     break-inside: avoid;
     page-break-inside: avoid;
+    break-after: page;
+    page-break-after: always;
   }
+}
+
+@page label50 {
+  size: 50mm 30mm;
+  margin: 1mm;
 }
 
 @page thermal80 {
   size: 80mm auto;
-  margin: 4mm;
+  margin: 2mm;
 }
 
 @page a4doc {
@@ -1327,6 +1342,10 @@ svg.lucide {
 
   html[data-print-profile="large_a4"] {
     page: a4doc;
+  }
+
+  html[data-print-profile="label_printer"] {
+    page: label50;
   }
 
   html[data-print-profile="large_a4"] .large-invoice,

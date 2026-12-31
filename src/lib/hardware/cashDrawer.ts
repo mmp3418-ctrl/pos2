@@ -9,10 +9,10 @@ export async function openCashDrawer(): Promise<HardwareActionResult> {
   const drawer = registry.cash_drawer;
   const printer = registry.thermal_80mm;
 
-  const printerPulse =
-    printer.transport === "usb" || printer.transport === "bluetooth" || printer.transport === "serial"
-      ? await sendRawToThermal(escPosDrawerKick())
-      : false;
+  const printerReady = printer.transport === "usb" || printer.transport === "bluetooth" || printer.transport === "serial";
+  const printerPulse = printerReady
+    ? (await sendRawToThermal(escPosDrawerKick(0))) || (await sendRawToThermal(escPosDrawerKick(1)))
+    : false;
 
   if (printerPulse) {
     appendHardwareLog("تم إرسال نبضة فتح الدرج عبر الطابعة الحرارية.");

@@ -238,7 +238,7 @@ export function PrintPreview({
               className="btn-primary flex-1"
             >
               <Icon icon={Printer} />
-              {format === "a4" ? "طباعة A4" : "طباعة الإيصال"}
+              {format === "a4" ? "طباعة A4" : "طباعة / إعادة الطباعة"}
             </button>
             {onClose ? (
               <button type="button" onClick={onClose} className="btn-secondary flex-1">

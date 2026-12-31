@@ -8,7 +8,6 @@ import { Icon } from "@/components/ui/Icon";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { BarcodeField } from "@/components/pos/BarcodeField";
 import { CartPanel } from "@/components/pos/CartPanel";
-import { PinnedEditor, PinnedRail, usePinnedItems } from "@/components/pos/PinnedItems";
 import { ProductCatalog } from "@/components/pos/ProductCatalog";
 import { ShiftGate, type OpenShift } from "@/components/pos/ShiftGate";
 import { SplitBillSheet } from "@/components/pos/SplitBillSheet";
@@ -163,9 +162,6 @@ export function PosWorkspace({
   const [lastReceiptReady, setLastReceiptReady] = useState(false);
   const [reprintLast, setReprintLast] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
-  const [pinnedEditorOpen, setPinnedEditorOpen] = useState(false);
-  const [pinNotice, setPinNotice] = useState<string | null>(null);
-  const pinned = usePinnedItems();
   const [splitOpen, setSplitOpen] = useState(false);
   const [hardwareMessage, setHardwareMessage] = useState<string | null>(null);
   const checkoutLock = useRef(false);
@@ -175,10 +171,6 @@ export function PosWorkspace({
   const offlineCount = sync.items.filter((item) => item.kind === "sale_complete").length + sync.legacySales;
   const offlineError = sync.items.find((item) => item.kind === "sale_complete" && item.error)?.error ?? null;
   const shiftSyncError = sync.items.find((item) => item.kind === "shift_open" && item.error)?.error ?? null;
-
-  const stockByProductId = useMemo(() => {
-    return Object.fromEntries(products.map((product) => [product.id, product.stock_qty]));
-  }, [products]);
 
   const subtotalMinor = useMemo(() => sumCartSubtotal(items), [items]);
   const discountResolved = useMemo(
@@ -297,26 +289,20 @@ export function PosWorkspace({
       return;
     }
 
-    if (product.stock_qty <= 0) {
-      setBarcodeFeedback(`الصنف غير متوفر في المخزون: ${product.name}`);
-      return;
-    }
-
     setItems((current) => {
       const existing = current.find((item) => item.product_id === product.id);
       if (existing) {
-        if (existing.qty + 1 > product.stock_qty) {
-          setBarcodeFeedback(`الكمية المطلوبة تتجاوز المخزون المتاح: ${product.name}`);
-          return current;
-        }
-
-        setBarcodeFeedback(null);
+        setBarcodeFeedback(
+          product.stock_qty <= 0 ? `بيع بصفر أو أقل من المخزون: ${product.name}` : null,
+        );
         return current.map((item) =>
           item.product_id === product.id ? { ...item, qty: item.qty + 1 } : item,
         );
       }
 
-      setBarcodeFeedback(null);
+      setBarcodeFeedback(
+        product.stock_qty <= 0 ? `بيع بصفر أو أقل من المخزون: ${product.name}` : null,
+      );
       return [
         ...current,
         {
@@ -407,7 +393,7 @@ export function PosWorkspace({
 
     for (const item of cart.items) {
       const product = products.find((entry) => entry.id === item.product_id);
-      if (!product || product.stock_qty <= 0) {
+      if (!product) {
         continue;
       }
 
@@ -416,7 +402,7 @@ export function PosWorkspace({
         name: product.name,
         barcode: product.barcode,
         unit_price_minor: product.sale_price_minor,
-        qty: Math.min(item.qty, Math.floor(product.stock_qty)),
+        qty: item.qty,
       });
     }
 
@@ -425,7 +411,7 @@ export function PosWorkspace({
     setCheckoutError(
       restoredItems.length === cart.items.length
         ? null
-        : "بعض أصناف السلة المعلّقة لم تعد متاحة وتم تعديلها حسب المخزون الحالي.",
+        : "بعض أصناف السلة المعلّقة لم تعد موجودة في الكتالوج وتم حذفها.",
     );
   }
 
@@ -614,9 +600,7 @@ export function PosWorkspace({
       setProducts((current) =>
         current.map((product) => {
           const sold = items.find((item) => item.product_id === product.id);
-          return sold
-            ? { ...product, stock_qty: Math.max(0, product.stock_qty - sold.qty) }
-            : product;
+          return sold ? { ...product, stock_qty: product.stock_qty - sold.qty } : product;
         }),
       );
       if (openDrawerAfter) {
@@ -655,6 +639,44 @@ export function PosWorkspace({
           options,
         ));
 
+      if (local && !local.error) {
+        const completed: CompletedReceipt = sale
+          ? {
+              invoice_number: sale.invoice_number,
+              created_at: new Date().toISOString(),
+              cashier_name: liveCashierName,
+              customer_name: null,
+              items,
+              subtotal_minor: majorToMinor(sale.subtotal, scale),
+              discount_minor: majorToMinor(sale.discount, scale),
+              total_minor: majorToMinor(sale.total, scale),
+              paid_minor: majorToMinor(sale.paid_amount, scale),
+              tendered_minor: checkoutTotals.totalMinor,
+              change_minor: 0,
+              remaining_minor: majorToMinor(sale.remaining_amount, scale),
+              payment_method: sale.payment_method,
+              store_snapshot: identitySnapshot,
+              ...(local.pending ? { pending_sync: true } : {}),
+            }
+          : localReceipt;
+        setReceipt(completed);
+        setReprintLast(false);
+        saveLastReceipt({ receipt: completed, store: liveStore });
+        setLastReceiptReady(true);
+        setProducts((current) =>
+          current.map((product) => {
+            const sold = items.find((item) => item.product_id === product.id);
+            return sold ? { ...product, stock_qty: product.stock_qty - sold.qty } : product;
+          }),
+        );
+        if (openDrawerAfter) {
+          openDrawer();
+        }
+        resetSaleFields();
+        await refreshCatalog();
+        return;
+      }
+
       if (error || !sale) {
         if (isQueueableCheckoutFailure(error)) {
           await queueLocalSale(error);
@@ -684,6 +706,7 @@ export function PosWorkspace({
         ...(local?.pending ? { pending_sync: true } : {}),
       };
       setReceipt(completed);
+      setReprintLast(false);
       saveLastReceipt({ receipt: completed, store: liveStore });
       setLastReceiptReady(true);
 
@@ -728,7 +751,6 @@ export function PosWorkspace({
       checkoutPending={checkoutPending}
       error={checkoutError ?? (totalsResult.ok ? null : totalsResult.error)}
       priceWarning={priceWarning}
-      stockByProductId={stockByProductId}
       hasLastReceipt={lastReceiptReady}
       onIncrease={(productId) => {
         const product = products.find((entry) => entry.id === productId);
@@ -871,24 +893,10 @@ export function PosWorkspace({
           </p>
         ) : null}
 
-        {pinNotice ? (
-          <p role="alert" className="text-sm font-medium text-zinc-900">
-            {pinNotice}
-          </p>
-        ) : null}
-
         <div className="grid min-h-0 min-w-0 flex-1 gap-4 overflow-x-clip lg:grid-cols-[minmax(0,1fr)_minmax(20rem,26rem)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_minmax(22rem,32rem)]">
-          <div className="flex min-h-0 min-w-0 flex-col gap-4 overflow-x-clip lg:flex-row">
-          <PinnedRail
-            products={products}
-            lowStockAt={storeSettings.low_stock_alert_enabled ? storeSettings.low_stock_threshold : null}
-            disabled={workspaceDisabled}
-            onAdd={addProduct}
-            onEdit={() => setPinnedEditorOpen(true)}
-          />
+          <div className="flex min-h-0 min-w-0 flex-col gap-4 overflow-x-clip">
           <ProductCatalog
-            pinned={pinned.refs}
-            onPinNotice={setPinNotice}
+            lowStockAt={storeSettings.low_stock_alert_enabled ? storeSettings.low_stock_threshold : null}
             barcodeField={
               <BarcodeField
                 value={barcode}
@@ -951,8 +959,6 @@ export function PosWorkspace({
         </div>
       ) : null}
 
-      <PinnedEditor open={pinnedEditorOpen} products={products} onClose={() => setPinnedEditorOpen(false)} />
-
       <SplitBillSheet
         key={splitOpen ? `split-${totals.totalMinor}` : "split-closed"}
         open={splitOpen}
@@ -971,6 +977,7 @@ export function PosWorkspace({
           store={liveStore}
           receipt={receipt}
           autoPrint={storeSettings.auto_print_receipt || reprintLast}
+          secondaryLabel={reprintLast ? "إغلاق المعاينة" : "بيع جديد"}
           onNewSale={() => {
             setReceipt(null);
             setReprintLast(false);

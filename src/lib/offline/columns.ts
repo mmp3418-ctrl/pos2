@@ -8,6 +8,8 @@ const ALIASES: Partial<Record<MirroredTable, Record<string, string[]>>> = {
   expenses: { notes: ["note"], category: ["title"] },
   customers: { notes: ["note"] },
   shifts: { cashier_id: ["user_id", "opened_by"] },
+  sales: { paid_amount: ["total"], remaining_amount: ["total"] },
+  sale_items: { line_total: ["total"] },
   stock_movements: { movement_type: ["type", "reason"], qty: ["qty_change", "delta_qty"], notes: ["note"] },
 };
 
@@ -39,7 +41,12 @@ export function adaptColumns(table: MirroredTable, row: Fields, error: { code?: 
     }
     return false;
   }
-  const missing = error.code === "PGRST204" ? /'([^']+)' column/.exec(message)?.[1] : undefined;
+  const missing =
+    error.code === "PGRST204"
+      ? /'([^']+)' column/.exec(message)?.[1]
+      : error.code === "42703"
+        ? /column "([^"]+)"/.exec(message)?.[1] ?? /column \w+\.(\w+)/.exec(message)?.[1]
+        : undefined;
   if (!missing || !(missing in row)) {
     return false;
   }

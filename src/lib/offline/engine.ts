@@ -444,9 +444,22 @@ export async function submitOperation(build: Build, options?: { id?: string; sta
   return { error: null, item };
 }
 
+const canRetry = (item: SyncItem) => isFailed(item) || (item.status === "pending" && Boolean(item.error));
+
 export async function retryOperation(id: string): Promise<void> {
   await mutateState((state) => {
-    state.queue = state.queue.map((i) => (i.id === id && isFailed(i) ? { ...i, status: "pending", error: null, uncertain: false, next_retry_at: null } : i));
+    state.queue = state.queue.map((i) => (i.id === id && canRetry(i) ? { ...i, status: "pending", error: null, uncertain: false, next_retry_at: null } : i));
+  });
+  if (isBrowserOffline()) {
+    await pingSupabaseReachability();
+  }
+  await flushQueue({ force: true });
+}
+
+/** Retries every failed or waiting item that already recorded an error. */
+export async function retryAllOperations(): Promise<void> {
+  await mutateState((state) => {
+    state.queue = state.queue.map((i) => (canRetry(i) ? { ...i, status: "pending", error: null, uncertain: false, next_retry_at: null } : i));
   });
   if (isBrowserOffline()) {
     await pingSupabaseReachability();

@@ -29,6 +29,7 @@ function QueueRow({ item, dependents }: { item: SyncItem; dependents: number }) 
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const failed = isFailed(item);
+  const retryable = failed || (item.status === "pending" && Boolean(item.error));
 
   async function run(action: (id: string) => Promise<void>) {
     if (busy) {
@@ -64,7 +65,7 @@ function QueueRow({ item, dependents }: { item: SyncItem; dependents: number }) 
       ) : null}
       {item.error ? <p className="text-sm text-zinc-900">{item.error}</p> : null}
       {error ? <p role="alert" className="text-sm font-medium text-danger">{error}</p> : null}
-      {failed && !confirming ? (
+      {retryable && !confirming ? (
         <div className="flex flex-wrap gap-2">
           <button type="button" className="btn-secondary" disabled={busy || !online} onClick={() => void run(retry)}>
             {busy ? "جارٍ الإرسال..." : "إعادة المحاولة"}
@@ -95,7 +96,7 @@ function QueueRow({ item, dependents }: { item: SyncItem; dependents: number }) 
 }
 
 export function SyncStatusBar({ compact = false }: { compact?: boolean }) {
-  const { online, pending, failed, items, legacySales, settingsPending, syncing, message, syncNow } = useOfflineSync();
+  const { online, pending, failed, items, legacySales, settingsPending, syncing, message, syncNow, retryAll } = useOfflineSync();
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
 
@@ -141,10 +142,15 @@ export function SyncStatusBar({ compact = false }: { compact?: boolean }) {
                   <p className="tabular-nums text-zinc-900">
                     {online ? "متصل" : "غير متصل"} · بالانتظار: {pending} · فشلت: {failed}
                   </p>
-                  <button type="button" className="btn-primary" disabled={syncing} onClick={() => void syncNow()}>
-                    <Icon icon={RefreshCw} className={syncing ? "animate-spin motion-reduce:animate-none" : undefined} />
-                    {syncing ? "جارٍ المزامنة..." : "مزامنة الآن"}
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className="btn-primary" disabled={syncing} onClick={() => void syncNow()}>
+                      <Icon icon={RefreshCw} className={syncing ? "animate-spin motion-reduce:animate-none" : undefined} />
+                      {syncing ? "جارٍ المزامنة..." : "مزامنة الآن"}
+                    </button>
+                    <button type="button" className="btn-secondary" disabled={syncing || !online || failed + pending === 0} onClick={() => void retryAll()}>
+                      إعادة محاولة الكل
+                    </button>
+                  </div>
                 </div>
                 <StoragePersistence />
                 {message ? <p role="status" className="text-zinc-900">{message}</p> : null}

@@ -349,6 +349,7 @@ export function SalesWorkspace({ store, sales, truncated }: SalesWorkspaceProps)
                           التفاصيل
                         </button>
                         <SalePrintButton sale={sale} store={liveStore} onReady={setReprintDetails} />
+                        <span className="sr-only">إعادة طباعة الفاتورة {sale.invoice_number}</span>
                       </div>
                     </td>
                   </tr>

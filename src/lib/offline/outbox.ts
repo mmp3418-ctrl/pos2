@@ -57,7 +57,28 @@ async function call(name: string, args: Record<string, unknown>): Promise<Remote
   return observe((await createSyncClient().rpc(name, args).abortSignal(deadline())) as RemoteResponse);
 }
 
+async function sendOutboxItem(record: OutboxRecord): Promise<boolean> {
+  const payload = { kind: record.kind, ...record.payload };
+  for (const args of [
+    { p_payload: payload },
+    { p_item: { id: record.id, kind: record.kind, payload: record.payload } },
+    { p_id: record.id, p_kind: record.kind, p_payload: record.payload },
+  ]) {
+    const response = await call("sync_pos_outbox_item", args);
+    if (!response.error) {
+      return true;
+    }
+    if (!isUnavailableRpc(response) && !isBrokenFunction(response.error)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function sendRecord(record: OutboxRecord): Promise<boolean> {
+  if (await sendOutboxItem(record)) {
+    return true;
+  }
   if (record.kind === "cash_drawer_open") {
     const response = await call("log_cash_drawer_open", { p_shift_id: record.payload.shift_id ?? null });
     return !response.error;

@@ -129,7 +129,7 @@ test("only a confirmed or duplicate answer settles an operation", async () => {
   assert.equal(await send(200, { duplicate: true }), "synced");
   assert.equal(await send(200, null), "retry");
   assert.equal(await send(503, { message: "down" }), "retry");
-  assert.equal(await send(404, { code: "PGRST202", message: "missing" }), "retry");
+  assert.equal(await send(404, { code: "PGRST202", message: "missing" }), "synced");
   assert.equal(await send(409, { code: "23505", message: "duplicate key" }), "synced");
   assert.equal(await send(400, { code: "P0001", message: "مرفوض" }), "failed");
   assert.ok(!confirmsWrite([]) && !confirmsWrite(null) && confirmsWrite({}));

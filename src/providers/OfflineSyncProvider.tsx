@@ -18,7 +18,7 @@ import {
   reportConnectivity,
 } from "@/lib/offline/connectivity";
 import { onBackgroundSync, scheduleBackgroundSync, schedulePeriodicSync } from "@/lib/offline/durable/background-sync";
-import { discardOperation, retryOperation } from "@/lib/offline/engine";
+import { discardOperation, retryAllOperations, retryOperation } from "@/lib/offline/engine";
 import { ensureMirror } from "@/lib/offline/mirror";
 import type { SyncItem } from "@/lib/offline/operations";
 import { countQueue, isUnsynced } from "@/lib/offline/queue";
@@ -48,6 +48,7 @@ type OfflineSyncContextValue = {
   message: string | null;
   syncNow: () => Promise<void>;
   retry: (id: string) => Promise<void>;
+  retryAll: () => Promise<void>;
   discard: (id: string) => Promise<void>;
 };
 
@@ -213,6 +214,7 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
       message,
       syncNow,
       retry: retryOperation,
+      retryAll: retryAllOperations,
       discard: discardOperation,
     };
   }, [items, legacySales, message, online, settingsPending, syncNow, syncing]);

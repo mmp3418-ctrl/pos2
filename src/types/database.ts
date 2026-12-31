@@ -627,6 +627,14 @@ export type Database = {
         Args: Record<PropertyKey, never>;
         Returns: Json;
       };
+      change_pos_user_password: {
+        Args: { p_user_id: string; p_new_password: string };
+        Returns: Json;
+      };
+      reset_pos_user_password: {
+        Args: { p_user_id: string; p_new_password: string };
+        Returns: Json;
+      };
       update_pos_user: {
         Args: {
           p_target_id: string;

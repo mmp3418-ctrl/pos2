@@ -155,7 +155,7 @@ function failure(response: RemoteResponse): WriteOutcome {
   return {
     ok: false,
     error: errorText(response.error),
-    missing: response.error?.code === "PGRST202",
+    missing: ["PGRST202", "PGRST203", "42883", "42703", "42P01"].includes(response.error?.code ?? ""),
     transient: isTransient(response),
   };
 }

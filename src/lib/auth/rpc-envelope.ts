@@ -12,6 +12,7 @@ const KNOWN_ERRORS: Array<[RegExp, string]> = [
   [/forbidden|denied|not.?allowed|unauthori[sz]ed|admin.?only|not.?admin|permission/i, "ليست لديك صلاحية تنفيذ هذه العملية."],
   [/weak|short|password.?(length|min)/i, "كلمة المرور قصيرة جدًا."],
   [/invalid.?username|username.?(invalid|required)/i, "اسم المستخدم غير صالح."],
+  [/user.?not.?found|not.?found/i, "المستخدم غير موجود."],
   [/missing|required/i, "أكمل جميع الحقول المطلوبة."],
 ];
 

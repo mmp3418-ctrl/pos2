@@ -24,7 +24,12 @@ function applyPrintPageStyle(profile: PrintProfile | "idle"): void {
     return;
   }
 
-  style.textContent = "@media print { @page { size: 80mm auto; margin: 4mm; } }";
+  if (profile === "label_printer") {
+    style.textContent = "@media print { @page { size: 50mm 30mm; margin: 1mm; } }";
+    return;
+  }
+
+  style.textContent = "@media print { @page { size: 80mm auto; margin: 2mm; } }";
 }
 
 export function setPrintProfile(profile: PrintProfile | "idle"): void {

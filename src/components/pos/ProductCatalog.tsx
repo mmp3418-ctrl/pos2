@@ -2,11 +2,9 @@
 
 import { PackageOpen, Search } from "lucide-react";
 
-import { PinToggle } from "@/components/pos/PinnedItems";
 import { Icon } from "@/components/ui/Icon";
 import { formatCurrency } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import type { PinnedRef } from "@/lib/pos/pinned-items";
 import type { PosCategory, PosProduct } from "@/lib/pos/types";
 
 type ProductCatalogProps = {
@@ -18,11 +16,10 @@ type ProductCatalogProps = {
   locale: string;
   disabled?: boolean;
   barcodeField?: React.ReactNode;
+  lowStockAt?: number | null;
   onCategoryChange: (categoryId: string | "all") => void;
   onSearchChange: (value: string) => void;
   onAddProduct: (product: PosProduct) => void;
-  pinned?: readonly PinnedRef[];
-  onPinNotice?: (message: string | null) => void;
 };
 
 export function ProductCatalog({
@@ -34,11 +31,10 @@ export function ProductCatalog({
   locale,
   disabled,
   barcodeField,
+  lowStockAt = null,
   onCategoryChange,
   onSearchChange,
   onAddProduct,
-  pinned,
-  onPinNotice,
 }: ProductCatalogProps) {
   const filters = [{ id: "all", name: "الكل" }, ...categories];
 
@@ -95,45 +91,48 @@ export function ProductCatalog({
       ) : (
         <div className="-m-1 grid min-h-0 flex-1 auto-rows-min grid-cols-2 content-start gap-3 overflow-y-auto p-1 @lg:grid-cols-3 @3xl:grid-cols-4">
           {products.map((product) => {
-            const outOfStock = product.stock_qty <= 0;
+            const empty = product.stock_qty <= 0;
+            const low = !empty && lowStockAt != null && product.stock_qty <= lowStockAt;
 
             return (
-              <div key={product.id} className="relative min-w-0">
-                {pinned ? (
-                  <PinToggle productId={product.id} name={product.name} refs={pinned} onNotice={onPinNotice} className="absolute end-1.5 top-1.5 z-10 size-10 min-h-10" />
-                ) : null}
-                <button
-                  type="button"
-                  disabled={disabled || outOfStock}
-                  onClick={() => onAddProduct(product)}
-                  className="flex min-h-32 w-full min-w-0 flex-col justify-between gap-4 rounded-2xl border border-zinc-200/80 bg-white p-4 pe-12 text-start shadow-xs transition-[border-color,scale] duration-150 hover:border-zinc-400 focus-visible:ring-2 focus-visible:ring-zinc-900/15 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <span className="block min-w-0">
-                    <span className="line-clamp-2 font-medium text-zinc-900">{product.name}</span>
-                    {product.barcode ? (
-                      <span className="mt-1 block truncate text-xs text-zinc-500">
-                        <bdi dir="ltr" className="tabular-nums font-medium">
-                          {product.barcode}
-                        </bdi>
-                      </span>
-                    ) : null}
-                  </span>
-                  <span className="flex w-full flex-wrap items-baseline justify-between gap-x-2">
-                    <span className="tabular-nums font-medium text-zinc-900">
-                      {formatCurrency(product.sale_price_minor, currency, locale)}
+              <button
+                key={product.id}
+                type="button"
+                disabled={disabled}
+                onClick={() => onAddProduct(product)}
+                className="flex min-h-32 w-full min-w-0 flex-col justify-between gap-4 rounded-2xl border border-zinc-200/80 bg-white p-4 text-start shadow-xs transition-[border-color,scale] duration-150 hover:border-zinc-400 focus-visible:ring-2 focus-visible:ring-zinc-900/15 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="block min-w-0">
+                  <span className="line-clamp-2 font-medium text-zinc-900">{product.name}</span>
+                  {product.barcode ? (
+                    <span className="mt-1 block truncate text-xs text-zinc-600">
+                      <bdi dir="ltr" className="tabular-nums font-medium">
+                        {product.barcode}
+                      </bdi>
                     </span>
-                    <span className="text-xs text-zinc-500">
-                      {outOfStock ? (
-                        "نفد"
-                      ) : (
-                        <>
-                          متوفر <span className="tabular-nums font-medium">{product.stock_qty}</span>
-                        </>
-                      )}
-                    </span>
+                  ) : null}
+                </span>
+                <span className="flex w-full flex-wrap items-baseline justify-between gap-x-2">
+                  <span className="tabular-nums font-medium text-zinc-900">
+                    {formatCurrency(product.sale_price_minor, currency, locale)}
                   </span>
-                </button>
-              </div>
+                  <span className={cn("text-xs font-medium", empty || low ? "text-zinc-900" : "text-zinc-600")}>
+                    {empty ? (
+                      <>
+                        نفد <span className="tabular-nums">{product.stock_qty}</span>
+                      </>
+                    ) : low ? (
+                      <>
+                        منخفض <span className="tabular-nums">{product.stock_qty}</span>
+                      </>
+                    ) : (
+                      <>
+                        متوفر <span className="tabular-nums font-medium">{product.stock_qty}</span>
+                      </>
+                    )}
+                  </span>
+                </span>
+              </button>
             );
           })}
         </div>

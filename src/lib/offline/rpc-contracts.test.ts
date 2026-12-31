@@ -238,7 +238,22 @@ test("a repeated checkout records one sale and deducts stock once", async () => 
   assert.equal(tables.products[0].stock_qty, 3);
 
   assert.equal((await send(saleItem("key-2"))).status, "synced");
-  assert.deepEqual(await send(saleItem("key-3")), { status: "failed", error: "المخزون غير كافٍ لإتمام العملية." });
+  assert.equal((await send(saleItem("key-3"))).status, "synced");
+  assert.equal(tables.sales.length, 3);
+});
+
+test("a broken sale function falls back to a direct sales upsert", async () => {
+  tables.products = [{ id: "p1", stock_qty: 0 }];
+  tables.sales = [];
+  tables.sale_items = [];
+  functions.create_sale_atomic = {
+    args: ["p_payload"],
+    run: () => fail("42703", 'column "client_sync_id" of relation "sales" does not exist'),
+  };
+  const sent = await sendOperation(saleItem("key-direct"), {});
+  assert.equal(sent.outcome.status, "synced");
+  assert.equal(tables.sales[0]?.idempotency_key, "key-direct");
+  assert.equal(tables.sale_items.length, 1);
 });
 
 test("checkout retries after a lost connection and falls back from a broken function", async () => {
@@ -252,7 +267,7 @@ test("checkout retries after a lost connection and falls back from a broken func
 
   functions.create_sale_atomic.run = () => fail("42703", 'column "client_sync_id" does not exist');
   assert.equal(await hasAtomicSale(), false);
-  assert.equal((await send(saleItem("key-1"))).status, "retry");
+  assert.equal((await send(saleItem("key-1"))).status, "synced");
   functions.complete_sale_instant_keyed = {
     args: ["p_shift_id", "p_discount", "p_payment_method", "p_items", "p_customer_id", "p_idempotency_key"],
     run: () => ({ sale_id: "old", invoice_number: 7, total: 18, paid_amount: 18, status: "paid" }),
@@ -266,7 +281,7 @@ test("checkout retries after a lost connection and falls back from a broken func
     args: ["p_payload"],
     run: () => fail("PGRST203", "Could not choose the best candidate function", 300),
   };
-  assert.equal((await send(saleItem("key-9"))).status, "retry");
+  assert.equal((await send(saleItem("key-9"))).status, "synced");
   functions.create_sale_atomic = {
     args: ["p_customer_id", "p_discount", "p_idempotency_key", "p_invoice_number", "p_items", "p_payment_method", "p_shift_id", "p_total"],
     run: (a) => ({ sale_id: "explicit", invoice_number: "INV-2", subtotal: 20, discount: 2, total: a.p_total, paid_amount: a.p_total, remaining_amount: 0, status: "paid", payment_method: "cash" }),

@@ -13,7 +13,9 @@ import {
   type PosUser,
 } from "@/lib/auth/pos-user";
 import { describeAuthError, envelopeToken, envelopeUser, readAuthEnvelope, type Envelope } from "@/lib/auth/rpc-envelope";
+import { readPosSession } from "@/lib/auth/pos-session";
 import type { AppDb } from "@/lib/data/db";
+import { createSyncClient } from "@/lib/supabase/client";
 import type { Database, UserRole } from "@/types/database";
 
 const RPC_TIMEOUT_MS = 10_000;
@@ -96,12 +98,32 @@ export async function authenticatePosUser(
   return { ok: true, session };
 }
 
+async function listUsersFromTable(): Promise<{ ok: true; users: StoreUserRow[] } | Failure> {
+  const response = await createSyncClient()
+    .from("pos_users")
+    .select("id, username, full_name, role, permissions, is_active")
+    .order("username")
+    .limit(200)
+    .abortSignal(AbortSignal.timeout(LIST_TIMEOUT_MS));
+  if (response.error) {
+    return { ok: false, error: response.error.code ? "تعذر تحميل المستخدمين." : NETWORK_ERROR, unreachable: !response.error.code };
+  }
+  const users = (response.data ?? []).flatMap((row) => {
+    const user = parsePosUser(row);
+    return user ? [{ ...user, last_login_at: null }] : [];
+  });
+  return { ok: true, users };
+}
+
 export async function listPosUsers(
   db: AppDb,
 ): Promise<{ ok: true; users: StoreUserRow[] } | Failure> {
   const response = await db.rpc("list_pos_users").abortSignal(AbortSignal.timeout(LIST_TIMEOUT_MS));
   const { data, error } = response;
   if (error) {
+    if (isMissingFunction(error)) {
+      return listUsersFromTable();
+    }
     const described = describeRpcError("list_pos_users", error, "تعذر تحميل المستخدمين.");
     return isUnreachable(response) ? { ok: false, error: NETWORK_ERROR, unreachable: true } : { ok: false, error: described };
   }
@@ -149,7 +171,99 @@ export async function createPosUser(
     return outcome;
   }
   const { id } = envelopeUser(outcome.body);
-  return { ok: true, id: typeof id === "string" ? id : "" };
+  const createdId = typeof id === "string" ? id : "";
+  if (createdId && input.role === "cashier") {
+    const session = readPosSession()?.user;
+    if (session) {
+      await updatePosUser(db, {
+        actorId: session.id,
+        userId: createdId,
+        role: input.role,
+        permissions: normalizePermissions(input.permissions, input.role),
+      });
+    }
+  }
+  return { ok: true, id: createdId };
+}
+
+async function callPasswordRpc(
+  db: AppDb,
+  name: "change_pos_user_password" | "reset_pos_user_password",
+  userId: string,
+  password: string,
+): Promise<{ ok: true } | Failure | null> {
+  const attempts = [
+    { p_user_id: userId, p_new_password: password },
+    { p_target_id: userId, p_new_password: password },
+    { p_id: userId, p_password: password },
+  ];
+  for (const args of attempts) {
+    const result = await db.rpc(name, args as { p_user_id: string; p_new_password: string }).abortSignal(timeout());
+    if (result.error && isMissingFunction(result.error)) {
+      continue;
+    }
+    if (result.error) {
+      return { ok: false, error: describeRpcError(name, result.error, "تعذر تغيير كلمة المرور.") };
+    }
+    const outcome = readEnvelope(name, result, "تعذر تغيير كلمة المرور.");
+    return outcome.ok ? { ok: true } : outcome;
+  }
+  return null;
+}
+
+/** Changes or resets a password through the dedicated functions, then the user update function. */
+export async function setPosUserPassword(
+  db: AppDb,
+  input: { actorId: string; userId: string; newPassword: string; reset?: boolean },
+): Promise<{ ok: true } | Failure> {
+  const invalid = validatePassword(input.newPassword);
+  if (invalid) {
+    return { ok: false, error: invalid };
+  }
+  const preferred = input.reset === false ? "change_pos_user_password" : "reset_pos_user_password";
+  const secondary = preferred === "reset_pos_user_password" ? "change_pos_user_password" : "reset_pos_user_password";
+  const first = await callPasswordRpc(db, preferred, input.userId, input.newPassword);
+  if (first) {
+    return first;
+  }
+  const second = await callPasswordRpc(db, secondary, input.userId, input.newPassword);
+  if (second) {
+    return second;
+  }
+  const result = await db
+    .rpc("update_pos_user", { p_target_id: input.userId, p_actor_id: input.actorId, p_new_password: input.newPassword })
+    .abortSignal(timeout());
+  if (result.error && isMissingFunction(result.error)) {
+    return { ok: false, error: "تعذر تغيير كلمة المرور. دوال كلمة المرور غير متاحة في قاعدة البيانات." };
+  }
+  const outcome = readEnvelope("update_pos_user", result, "تعذر تغيير كلمة المرور.");
+  return outcome.ok ? { ok: true } : outcome;
+}
+
+async function updateUserRow(
+  input: {
+    actorId: string;
+    userId: string;
+    fullName?: string;
+    role?: UserRole;
+    isActive?: boolean;
+    permissions?: PosPermissions;
+  },
+): Promise<{ ok: true } | Failure> {
+  const actor = readPosSession()?.user;
+  if (!actor || actor.id !== input.actorId || actor.role !== "admin") {
+    return { ok: false, error: "ليست لديك صلاحية تنفيذ هذه العملية." };
+  }
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (input.fullName !== undefined) patch.full_name = cleanFullName(input.fullName);
+  if (input.role !== undefined) patch.role = input.role;
+  if (input.isActive !== undefined) patch.is_active = input.isActive;
+  if (input.permissions !== undefined) patch.permissions = normalizePermissions(input.permissions, input.role ?? "cashier");
+  const response = await createSyncClient().from("pos_users").update(patch).eq("id", input.userId).select("id").abortSignal(timeout());
+  if (response.error) {
+    return { ok: false, error: response.error.code === "42501" ? "ليست لديك صلاحية تعديل المستخدمين." : "تعذر حفظ بيانات المستخدم." };
+  }
+  return response.data?.length ? { ok: true } : { ok: false, error: "تعذر حفظ بيانات المستخدم. تحقق من الصلاحية أو وجود الحساب." };
 }
 
 export async function updatePosUser(
@@ -189,7 +303,20 @@ export async function updatePosUser(
   }
   if (input.newPassword !== undefined) args.p_new_password = input.newPassword;
 
+  if (input.newPassword !== undefined && input.fullName === undefined && input.role === undefined && input.isActive === undefined && input.permissions === undefined) {
+    return setPosUserPassword(db, { actorId: input.actorId, userId: input.userId, newPassword: input.newPassword, reset: input.userId !== input.actorId });
+  }
+
   const result = await db.rpc("update_pos_user", args).abortSignal(timeout());
+  if (result.error && isMissingFunction(result.error)) {
+    if (input.newPassword !== undefined) {
+      const password = await setPosUserPassword(db, { actorId: input.actorId, userId: input.userId, newPassword: input.newPassword });
+      if (!password.ok) {
+        return password;
+      }
+    }
+    return updateUserRow(input);
+  }
   const outcome = readEnvelope("update_pos_user", result, "تعذر حفظ بيانات المستخدم.");
   return outcome.ok ? { ok: true } : outcome;
 }

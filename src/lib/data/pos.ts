@@ -52,11 +52,19 @@ export async function checkoutSale(
   if (!local.item) {
     return { data: null, error: local.error, pending: false };
   }
-  const row = local.item.effects.find((effect) => effect.table === "sales")?.insert ?? {};
+  const row = (local.item.effects.find((effect) => effect.table === "sales")?.insert ?? {}) as Record<string, unknown>;
   const confirmed = local.item.status === "synced" ? local.item.result ?? {} : {};
   const known = Object.fromEntries(Object.entries(confirmed).filter(([, value]) => value != null && value !== ""));
+  const parsed = parseCompleteSaleResult({
+    ...row,
+    sale_id: local.item.id,
+    invoice_number: String(known.invoice_number ?? row.invoice_number ?? localInvoiceNumber(local.item.id)),
+    status: row.status ?? "paid",
+    payment_method: row.payment_method ?? args.p_payment_method,
+    ...known,
+  });
   return {
-    data: parseCompleteSaleResult({ ...row, sale_id: local.item.id, ...known }),
+    data: parsed,
     error: null,
     pending: local.item.status !== "synced",
   };

@@ -36,8 +36,8 @@ export function escPosCut(): Uint8Array {
   return new Uint8Array([0x1d, 0x56, 0x00]);
 }
 
-export function escPosDrawerKick(): Uint8Array {
-  return new Uint8Array([0x1b, 0x70, 0x00, 0x19, 0xfa]);
+export function escPosDrawerKick(pin: 0 | 1 = 0): Uint8Array {
+  return new Uint8Array([0x1b, 0x70, pin, 0x19, 0xfa]);
 }
 
 export function containsArabic(value: string): boolean {
@@ -62,6 +62,7 @@ export function buildTsplLabel(input: {
 }): Uint8Array {
   const commands = [
     "SIZE 50 mm,30 mm",
+    "DIRECTION 1",
     "GAP 2 mm,0",
     "CLS",
     `TEXT 20,20,"0",0,1,1,"${input.name.replace(/"/g, "")}"`,

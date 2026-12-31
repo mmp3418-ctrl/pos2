@@ -22,7 +22,7 @@ import {
   type PosPermissions,
 } from "@/lib/auth/pos-user";
 import { afterSuccessfulMutation } from "@/lib/data/mutate";
-import { createPosUser, updatePosUser, type StoreUserRow } from "@/lib/data/pos-users";
+import { createPosUser, setPosUserPassword, updatePosUser, type StoreUserRow } from "@/lib/data/pos-users";
 import { hasErrors, type FieldErrors } from "@/lib/setup/validation";
 import { createClient } from "@/lib/supabase/client";
 import { ensureOnline, isOnline } from "@/lib/offline/connectivity";
@@ -198,9 +198,19 @@ function UserEditor({
     setPasswordFeedback({});
     if (!invalid) {
       void run("password", async () => {
-        if (await apply({ newPassword: password }, "تم تغيير كلمة المرور.", setPasswordFeedback)) {
-          setPassword("");
+        const result = await setPosUserPassword(createClient(), {
+          actorId,
+          userId: user.id,
+          newPassword: password,
+          reset: !isSelf,
+        });
+        if (!result.ok) {
+          setPasswordFeedback({ error: result.error });
+          return;
         }
+        setPassword("");
+        setPasswordFeedback({ success: "تم تغيير كلمة المرور." });
+        await onSaved();
       });
     }
   }
