@@ -34,6 +34,8 @@ import { checkStoreConfigured } from "@/lib/setup/guard";
 import { loadLiveShellState } from "@/lib/data/session";
 import type { LiveProfile } from "@/lib/data/session";
 import {
+  loadSavedSettings,
+  preferSavedSettings,
   withSettingsDefaults,
   type LiveStoreSettings,
 } from "@/lib/data/settings";
@@ -164,7 +166,7 @@ export function AppSyncProvider({
 
   useEffect(() => {
     // An empty name marks the placeholder shown before any settings load.
-    if (!profile.id || !readPosSession() || !storeSettings.store_name) {
+    if (!profile.id || !readPosSession() || !storeSettings.store_name || storeSettings.uninitialized) {
       return;
     }
 
@@ -192,8 +194,12 @@ export function AppSyncProvider({
     }
     try {
       if (isBrowserOffline()) {
+        const saved = await loadSavedSettings();
         setStoreSettings((current) => {
-          const edits = current.store_name ? localSettingsOverlay(current, readLocalSettings()) : {};
+          if (!current.store_name || current.uninitialized) {
+            return saved ?? current;
+          }
+          const edits = localSettingsOverlay(current, readLocalSettings());
           return Object.keys(edits).length > 0 ? withSettingsDefaults({ ...current, ...edits }) : current;
         });
         setActiveShift(await loadLiveShift(createClient(), profile.id, currencyRef.current.code, currencyRef.current.locale));
@@ -214,7 +220,7 @@ export function AppSyncProvider({
 
       setProfile(next.profile);
       setActiveShift(next.activeShift);
-      setStoreSettings(fresh ?? next.storeSettings);
+      setStoreSettings((current) => preferSavedSettings(current, fresh ?? next.storeSettings));
       if (fresh) {
         writeModuleCache("settings", fresh);
       }

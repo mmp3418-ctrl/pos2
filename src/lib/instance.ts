@@ -1,5 +1,9 @@
 const MAX_PART_LENGTH = 64;
 const UNCONFIGURED_KEY = "unconfigured";
+// Keeps this deployment's storage stable when a host omits NEXT_PUBLIC_INSTANCE_ID.
+const KNOWN_INSTANCES: Record<string, string> = { jwhehoomjecqjkmoskbt: "pos2_jwhehoomjecqjkmoskbt" };
+
+const unquote = (value: string) => value.trim().replace(/^(["'])(.*)\1$/, "$2").trim();
 
 /** FNV-1a, enough to tell apart inputs that sanitize to the same text. */
 function fingerprint(value: string): string {
@@ -45,8 +49,8 @@ function projectRef(supabaseUrl: string): string {
  * Supabase project still yields separate storage.
  */
 export function deriveInstanceKey(supabaseUrl?: string | null, instanceId?: string | null): string {
-  const project = projectRef(supabaseUrl?.trim() ?? "");
-  const id = sanitize(instanceId?.trim() ?? "");
+  const project = projectRef(unquote(supabaseUrl ?? ""));
+  const id = sanitize(unquote(instanceId ?? "")) || (Object.hasOwn(KNOWN_INSTANCES, project) ? KNOWN_INSTANCES[project] : "");
   if (!id || !project) {
     return id || project || UNCONFIGURED_KEY;
   }

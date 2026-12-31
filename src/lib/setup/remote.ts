@@ -1,5 +1,6 @@
 import { asRecord } from "@/lib/auth/pos-user";
 import type { AppDb } from "@/lib/data/db";
+import { fetchSettingsRow } from "@/lib/settings/canonical-row";
 import { parseHasUsers, resolveStoreConfigured, type RemoteSetupState } from "@/lib/setup/access";
 import { parseSetupFlag } from "@/lib/setup/state";
 
@@ -28,13 +29,10 @@ async function readHasUsers(db: AppDb, timeoutMs: number): Promise<boolean | nul
 }
 
 async function readSetupCompleted(db: AppDb, timeoutMs: number): Promise<boolean | null> {
-  const { data, error } = await db
-    .from("store_settings")
-    .select("setup_completed")
-    .limit(1)
-    .retry(false)
-    .abortSignal(AbortSignal.timeout(timeoutMs))
-    .maybeSingle();
+  const { data, error } = await fetchSettingsRow(db, "setup_completed", {
+    signal: AbortSignal.timeout(timeoutMs),
+    retry: false,
+  });
   const stored = error ? null : parseSetupFlag(data?.setup_completed);
   if (stored !== null || isUnreachable(error)) {
     return stored;

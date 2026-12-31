@@ -18,6 +18,8 @@ import { loadLiveShellState } from "@/lib/data/session";
 import type { LiveProfile } from "@/lib/data/session";
 import {
   DEFAULT_STORE_SETTINGS,
+  loadSavedSettings,
+  preferSavedSettings,
   type LiveStoreSettings,
 } from "@/lib/data/settings";
 import type { LiveShift } from "@/lib/data/shifts";
@@ -120,17 +122,16 @@ export function DashboardShell({
       }
 
       const cachedShell = getCachedShell() ?? asShellState(await idbGet(IDB_KEYS.shell));
+      const saved = await loadSavedSettings();
       if (cancelled) {
         return;
       }
+      const cachedSettings = cachedShell?.storeSettings;
+      const storeSettings = saved ?? (cachedSettings?.store_name ? cachedSettings : FALLBACK_SHELL.storeSettings);
       const restored: ShellState =
         cachedShell?.profile.id === stored.user.id
-          ? { ...cachedShell, profile: stored.user }
-          : {
-              ...FALLBACK_SHELL,
-              storeSettings: cachedShell?.storeSettings ?? FALLBACK_SHELL.storeSettings,
-              profile: stored.user,
-            };
+          ? { ...cachedShell, storeSettings, profile: stored.user }
+          : { ...FALLBACK_SHELL, storeSettings, profile: stored.user };
       writeShellCache(restored);
       setLive((current) => current ?? restored);
 
@@ -154,7 +155,7 @@ export function DashboardShell({
         }
 
         const next: ShellState = {
-          storeSettings: nextLive.storeSettings,
+          storeSettings: preferSavedSettings(restored.storeSettings, nextLive.storeSettings),
           profile: nextLive.profile,
           activeShift: nextLive.activeShift,
         };

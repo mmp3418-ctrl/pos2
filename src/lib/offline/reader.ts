@@ -5,9 +5,12 @@ import { kvGet, kvSet, readOfflinePosUsers, readOfflineStoreSettings } from "@/l
 import { isBrowserOffline } from "@/lib/offline/connectivity";
 import { LocalQuery, queryError, type RowSource } from "@/lib/offline/local-query";
 import { ensureMirror, isTruncated, refreshMirror } from "@/lib/offline/mirror";
-import { deadline, observe, type RemoteResponse } from "@/lib/offline/remote";
+import { deadline, observe } from "@/lib/offline/remote";
 import { localStoreAvailable, readState } from "@/lib/offline/store";
 import { isMirroredTable, type MirroredTable } from "@/lib/offline/tables";
+import { fetchSettingsRow } from "@/lib/settings/canonical-row";
+import { hydrateLocalSettings } from "@/lib/settings/local-store";
+import { settingsTime } from "@/lib/settings/reconcile";
 import { createSyncClient } from "@/lib/supabase/client";
 
 type Row = Record<string, unknown>;
@@ -16,7 +19,7 @@ const SETTINGS_FRESH_MS = 5000;
 let settingsRead: { at: number; row: Promise<Row | null> } | null = null;
 
 async function fetchSettings(): Promise<Row | null> {
-  const response = observe((await createSyncClient().from("store_settings").select("*").limit(1).abortSignal(deadline()).maybeSingle()) as RemoteResponse<Row>);
+  const response = observe(await fetchSettingsRow(createSyncClient(), "*", { signal: deadline() }));
   if (!response.error && response.data) {
     await kvSet(SETTINGS_KEY, response.data);
     return response.data;
@@ -35,8 +38,16 @@ async function settingsRow(localOnly: boolean): Promise<Row | null> {
     }
   }
   const [raw, mapped] = await Promise.all([kvGet<Row>(SETTINGS_KEY), readOfflineStoreSettings<Row>()]);
+  if (!raw || !mapped) {
+    return raw ?? mapped;
+  }
+  const rawAt = settingsTime(raw.updated_at);
+  const mappedAt = settingsTime(mapped.updated_at);
+  if (rawAt !== null && mappedAt !== null && rawAt > mappedAt) {
+    return raw;
+  }
   // The mapped copy also carries edits made on this device.
-  return raw || mapped ? { ...raw, ...mapped } : null;
+  return { ...raw, ...mapped, updated_at: mapped.updated_at ?? raw.updated_at };
 }
 
 async function profileRows(): Promise<Row[]> {
@@ -50,7 +61,7 @@ function source(localOnly: boolean): RowSource {
   const loaded = new Map<string, Promise<Row[]>>();
   return async (table) => {
     if (table === "store_settings") {
-      const row = await settingsRow(localOnly);
+      const [row] = await Promise.all([settingsRow(localOnly), hydrateLocalSettings()]);
       if (!row) {
         return queryError("LOCAL", "no local store settings");
       }

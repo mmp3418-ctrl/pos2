@@ -44,7 +44,8 @@ BEGIN
 
   FOR r IN
     SELECT oid::regprocedure AS signature FROM pg_proc WHERE pronamespace = 'pos_private'::regnamespace
-      AND proname IN ('authenticate_pos_user', 'create_pos_user', 'list_pos_users', 'update_pos_user', 'has_pos_users')
+      AND proname IN ('authenticate_pos_user', 'create_pos_user', 'list_pos_users', 'update_pos_user', 'has_pos_users',
+                      'upsert_store_settings_sync')
   LOOP
     EXECUTE format('ALTER FUNCTION %s SET SCHEMA public', r.signature);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO anon, authenticated', r.signature);

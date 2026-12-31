@@ -1,8 +1,10 @@
-import { instanceScoped } from "@/lib/instance";
+import { instanceKey, instanceScoped } from "@/lib/instance";
 import { kvGet, kvSet } from "@/lib/offline-db";
-import { normalizeCurrencyCode } from "@/lib/settings/currency";
+import { readSetting, settingsColumn, type SettingsPatch } from "@/lib/settings/columns";
+import { reconcileSettings, settingsTime, type RetainedSetting } from "@/lib/settings/reconcile";
 
-export type SettingsPatch = Record<string, unknown>;
+export { SETTINGS_COLUMN_ALIASES, readSetting, settingsColumn, toSettingsColumns, type SettingsPatch } from "@/lib/settings/columns";
+export { toSettingsPayload } from "@/lib/settings/reconcile";
 
 export type LocalSessionSnapshot = {
   id: string | null;
@@ -20,6 +22,9 @@ export type LocalSettingsRecord = {
   setup_completed: boolean;
   session: LocalSessionSnapshot | null;
   updated_at: string;
+  remote_updated_at?: string | null;
+  retained?: Record<string, RetainedSetting>;
+  instance?: string;
 };
 
 export const LOCAL_SETTINGS_EVENT = "manzuma.local-settings.changed";
@@ -27,53 +32,8 @@ const STORAGE_KEY = instanceScoped("manzuma.store-settings.v1");
 // Outside the "module." prefix so clearing caches keeps unsynced changes.
 const IDB_KEY = "settings.dual-write";
 
-/** Other column names the same settings are stored under. */
-export const SETTINGS_COLUMN_ALIASES: Record<string, string> = {
-  store_name: "name",
-  currency_code: "currency",
-  business_activity: "business_category",
-  rounding_rule: "rounding_mode",
-  show_sku_on_receipt: "show_barcode_on_receipt",
-  session_lock_minutes: "auto_lock_minutes",
-  theme_palette: "theme_key",
-  theme_accent: "accent_hex",
-};
-
-/** Names used by the compact schema; written only where that column exists. */
-const COMPACT_ALIASES: Record<string, string> = {
-  business_activity: "activity_type",
-  default_discount_type: "default_discount_mode",
-};
-
-/** The column of `row` that holds a setting, if any. */
-export function settingsColumn(key: string, row: SettingsPatch): string | null {
-  return [key, SETTINGS_COLUMN_ALIASES[key], COMPACT_ALIASES[key]].find((column) => column && column in row) ?? null;
-}
-
-/** Reads a setting from `row` under whichever name it is stored. */
-export function readSetting(key: string, row: SettingsPatch): unknown {
-  const column = settingsColumn(key, row);
-  if (!column) {
-    return undefined;
-  }
-  const value = row[column];
-  if (key === "currency_code") {
-    return normalizeCurrencyCode(value);
-  }
-  return column === "activity_type" && value === "general" ? null : value;
-}
-
-/** Values to write straight into `row`, leaving out settings it has no column for. */
-export function toSettingsColumns(patch: SettingsPatch, row: SettingsPatch): SettingsPatch {
-  const columns: SettingsPatch = {};
-  for (const [key, value] of Object.entries(patch)) {
-    const column = settingsColumn(key, row);
-    if (column && column !== "id") {
-      columns[column] = value === null && column === "activity_type" ? "general" : value;
-    }
-  }
-  return columns;
-}
+// Used when web storage is unavailable or has not been refilled from IndexedDB.
+let memory: LocalSettingsRecord | null = null;
 
 function asPatch(value: unknown): SettingsPatch {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as SettingsPatch) : {};
@@ -84,7 +44,13 @@ export function parseLocalSettings(value: unknown): LocalSettingsRecord | null {
   if (typeof record.updated_at !== "string") {
     return null;
   }
+  if (typeof record.instance === "string" && record.instance !== instanceKey) {
+    return null;
+  }
   const pending = asPatch(record.pending);
+  const retained = Object.fromEntries(
+    Object.entries(asPatch(record.retained)).filter(([, entry]) => "value" in asPatch(entry)),
+  ) as Record<string, RetainedSetting>;
   return {
     settings: asPatch(record.settings),
     pending,
@@ -93,6 +59,11 @@ export function parseLocalSettings(value: unknown): LocalSettingsRecord | null {
     setup_completed: record.setup_completed === true,
     session: (record.session as LocalSessionSnapshot | null) ?? null,
     updated_at: record.updated_at,
+    ...("remote_updated_at" in record
+      ? { remote_updated_at: typeof record.remote_updated_at === "string" ? record.remote_updated_at : null }
+      : {}),
+    ...(Object.keys(retained).length > 0 ? { retained } : {}),
+    ...(typeof record.instance === "string" ? { instance: record.instance } : {}),
   };
 }
 
@@ -121,10 +92,11 @@ export function parseLocalSettingsRaw(raw: string | null): LocalSettingsRecord |
 }
 
 export function readLocalSettings(): LocalSettingsRecord | null {
-  return parseLocalSettingsRaw(readLocalSettingsRaw());
+  return parseLocalSettingsRaw(readLocalSettingsRaw()) ?? memory;
 }
 
 function writeWebStorage(record: LocalSettingsRecord): boolean {
+  memory = record;
   const raw = JSON.stringify(record);
   let stored = false;
   for (const name of ["localStorage", "sessionStorage"] as const) {
@@ -139,7 +111,8 @@ function writeWebStorage(record: LocalSettingsRecord): boolean {
   return stored;
 }
 
-export async function writeLocalSettings(record: LocalSettingsRecord): Promise<void> {
+export async function writeLocalSettings(unsaved: LocalSettingsRecord): Promise<void> {
+  const record = { ...unsaved, instance: instanceKey };
   const web = writeWebStorage(record);
   const idb = await kvSet(IDB_KEY, record);
   if (!web || !idb) {
@@ -186,16 +159,21 @@ async function adoptLegacyOverrides(): Promise<LocalSettingsRecord | null> {
 
 /** Restores the newer copy when one of the two stores lost it. */
 export async function hydrateLocalSettings(): Promise<LocalSettingsRecord | null> {
-  const web = readLocalSettings();
+  if (typeof window === "undefined") {
+    return null;
+  }
   const idb = parseLocalSettings(await kvGet(IDB_KEY));
+  const web = parseLocalSettingsRaw(readLocalSettingsRaw());
   if (!web && !idb) {
     return adoptLegacyOverrides();
   }
-  if (idb && (!web || idb.updated_at > web.updated_at)) {
+  const webAt = settingsTime(web?.updated_at) ?? 0;
+  const idbAt = settingsTime(idb?.updated_at) ?? 0;
+  if (idb && (!web || idbAt > webAt)) {
     writeWebStorage(idb);
     return idb;
   }
-  if (web && (!idb || web.updated_at > idb.updated_at)) {
+  if (web && (!idb || webAt > idbAt)) {
     await kvSet(IDB_KEY, web);
   }
   return web;
@@ -210,35 +188,18 @@ export function subscribeLocalSettings(onChange: () => void): () => void {
   };
 }
 
-/** Sends each value under both known column names. */
-export function toSettingsPayload(patch: SettingsPatch): SettingsPatch {
-  const payload: SettingsPatch = { ...patch };
-  for (const [key, alias] of Object.entries(SETTINGS_COLUMN_ALIASES)) {
-    if (key in patch) {
-      payload[alias] = key === "business_activity" ? (patch[key] ?? "") : patch[key];
-    }
-  }
-  return payload;
-}
-
 /**
- * Local values that take precedence over a database row: unsynced changes,
- * and settings the row has no column for.
+ * Local values that take precedence over a database row: newer or unsynced
+ * changes, saved identity values the row lost, and settings it has no column for.
  */
 export function localSettingsOverlay(
   row: SettingsPatch,
   record: LocalSettingsRecord | null,
 ): SettingsPatch {
-  if (!record) {
+  if (!record || isAbandonedSetup(record)) {
     return {};
   }
-  const overlay: SettingsPatch = {};
-  for (const [key, value] of Object.entries(record.settings)) {
-    if (!settingsColumn(key, row)) {
-      overlay[key] = value;
-    }
-  }
-  return record.pending_db_sync && !isAbandonedSetup(record) ? { ...overlay, ...record.pending } : overlay;
+  return reconcileSettings(row, record).overlay;
 }
 
 /** An onboarding attempt whose admin account was never created. */

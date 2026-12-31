@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { getAuthenticatedProfile } from "@/lib/auth/session";
 import { getSupabasePublicConfig } from "@/lib/env";
+import { fetchSettingsRow } from "@/lib/settings/canonical-row";
 import { createClient } from "@/lib/supabase/server";
 
 export async function GET() {
@@ -29,12 +30,7 @@ export async function GET() {
       const started = Date.now();
       const [listed, settings, setup, snapshots] = await Promise.all([
         supabase.storage.from("store-assets").list("", { limit: 1 }),
-        supabase
-          .from("store_settings")
-          .select("id")
-          .limit(1)
-          .abortSignal(AbortSignal.timeout(5000))
-          .then((result) => {
+        fetchSettingsRow(supabase, "id", { signal: AbortSignal.timeout(5000) }).then((result) => {
             latencyMs = Date.now() - started;
             return result;
           }),
@@ -42,7 +38,7 @@ export async function GET() {
         supabase.from("document_store_snapshots").select("document_key").limit(1),
       ]);
       databaseReachable = !settings.error;
-      dataAccessReady = (settings.data?.length ?? 0) > 0;
+      dataAccessReady = settings.data !== null;
       setupReady = !setup.error;
       snapshotsReady = !snapshots.error;
       if (listed.error) {

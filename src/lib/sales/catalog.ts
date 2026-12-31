@@ -1,4 +1,5 @@
 import type { AppDb } from "@/lib/data/db";
+import { loadStoreSettings } from "@/lib/data/settings";
 import { getCurrencyScale, majorToMinor } from "@/lib/money";
 
 import { isMissingColumn, isMissingRelation } from "./schema";
@@ -39,37 +40,7 @@ export async function loadSalesModule(supabase: AppDb): Promise<{
   truncated: boolean;
 }> {
 
-  const storeWithLogo = await supabase
-    .from("store_settings")
-    .select(
-      "store_name, logo_url, currency_code, locale, timezone, phone, address, receipt_header, receipt_footer",
-    )
-    .limit(1)
-    .maybeSingle();
-
-  const storeFallback = storeWithLogo.error
-    ? await supabase
-        .from("store_settings")
-        .select("logo_url, phone, address, receipt_footer")
-        .limit(1)
-        .maybeSingle()
-    : null;
-
-  const storeRow = storeWithLogo.data
-    ? storeWithLogo.data
-    : storeFallback?.data
-      ? {
-          store_name: "متجر المنظومة",
-          logo_url: storeFallback.data.logo_url,
-          currency_code: "LYD",
-          locale: "ar-LY",
-          timezone: "Africa/Tripoli",
-          phone: storeFallback.data.phone,
-          address: storeFallback.data.address,
-          receipt_header: null,
-          receipt_footer: storeFallback.data.receipt_footer,
-        }
-      : null;
+  const storeRow = await loadStoreSettings(supabase);
 
   const canonicalSales = await supabase
     .from("sales")

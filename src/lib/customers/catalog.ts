@@ -1,4 +1,5 @@
 import type { AppDb } from "@/lib/data/db";
+import { loadStoreSettings } from "@/lib/data/settings";
 import { getCurrencyScale, majorToMinor } from "@/lib/money";
 import { isMissingColumn } from "@/lib/sales/schema";
 
@@ -32,13 +33,7 @@ export async function loadCustomersModule(supabase: AppDb): Promise<{
   customers: CustomerRow[];
 }> {
 
-  const storeWithLogo = await supabase
-    .from("store_settings")
-    .select("store_name, currency_code, locale, timezone")
-    .limit(1)
-    .maybeSingle();
-
-  const storeRow = storeWithLogo.data;
+  const storeRow = await loadStoreSettings(supabase);
   const currency = storeRow?.currency_code ?? "LYD";
   const locale = storeRow?.locale ?? "ar-LY";
   const scale = getCurrencyScale(currency, locale);

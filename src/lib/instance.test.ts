@@ -30,6 +30,13 @@ test("an id that already ends with the project ref is kept as is", () => {
   assert.equal(deriveInstanceKey(URL_A, "shop_aaaaaaaaaaaaaaaaaaaa"), "shop_aaaaaaaaaaaaaaaaaaaa");
 });
 
+test("the pos2 project keeps its instance id even when the variable is unset", () => {
+  const url = "https://jwhehoomjecqjkmoskbt.supabase.co";
+  assert.equal(deriveInstanceKey(url, "pos2_jwhehoomjecqjkmoskbt"), "pos2_jwhehoomjecqjkmoskbt");
+  assert.equal(deriveInstanceKey(url, '"pos2_jwhehoomjecqjkmoskbt"'), "pos2_jwhehoomjecqjkmoskbt");
+  assert.equal(deriveInstanceKey(url, undefined), "pos2_jwhehoomjecqjkmoskbt");
+});
+
 test("changing either input yields a different key", () => {
   const keys = [
     deriveInstanceKey(URL_A, "shop"),
@@ -121,10 +128,10 @@ test("service worker only uses and prunes this instance's caches", async () => {
   assert.equal(isInstanceWorker(null), false);
 
   const foreign = ["manzuma-shell-v3", "elsewhere:manzuma-shell-v3"];
-  const worker = loadWorker(SERVICE_WORKER_URL, [...foreign, instanceScoped("manzuma-shell-v2")]);
+  const worker = loadWorker(SERVICE_WORKER_URL, [...foreign, instanceScoped("manzuma-shell-v3")]);
   await worker.dispatch("activate");
   await worker.dispatch("message", { type: "CLEAR_SHELLS" });
-  assert.deepEqual([...worker.names], [...foreign, instanceScoped("manzuma-shell-v3")]);
+  assert.deepEqual([...worker.names], [...foreign, instanceScoped("manzuma-shell-v4")]);
 });
 
 test("service worker without a valid key stays passive", () => {

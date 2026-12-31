@@ -268,7 +268,7 @@ export async function persistOfflineStoreSettings(
   settings: Record<string, unknown>,
 ): Promise<boolean> {
   // The shell placeholder shown before settings load has no name.
-  if (!settings.store_name) {
+  if (!settings.store_name || settings.uninitialized === true) {
     return false;
   }
   await kvSet("store_settings.current", settings);

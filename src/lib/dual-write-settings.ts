@@ -12,17 +12,19 @@ import {
   type StoreSettingsUpdate,
 } from "@/lib/data/settings";
 import { forgetSettingsRow } from "@/lib/offline/reader";
+import { isTransient, type RemoteResponse } from "@/lib/offline/remote";
+import { fetchSettingsRow, settingsRowId } from "@/lib/settings/canonical-row";
+import { settingsSnapshot } from "@/lib/settings/columns";
 import {
   hydrateLocalSettings,
   isAbandonedSetup,
-  mergeRemoteSettings,
-  toSettingsColumns,
-  toSettingsPayload,
   writeLocalSettings,
   type LocalSessionSnapshot,
   type LocalSettingsRecord,
   type SettingsPatch,
 } from "@/lib/settings/local-store";
+import { guardSettingsPatch, nextSettingsTime, reconcileSettings } from "@/lib/settings/reconcile";
+import { writeRemoteSettings, type SettingsRemote, type SettingsWriteResult, type WriteOutcome } from "@/lib/settings/remote-write";
 import { describeSettingsError } from "@/lib/settings/write-errors";
 import { markLocalSetupFlag } from "@/lib/setup/state";
 import { createClient, createSyncClient } from "@/lib/supabase/client";
@@ -119,67 +121,59 @@ async function createAdmin(entry: { admin: DualWriteAdmin; attempted: boolean })
   }
 }
 
-/** Writes straight to the settings row where no sync function is installed. */
-async function updateSettingsRow(patch: SettingsPatch): Promise<void> {
-  const db = createSyncClient();
-  const deadline = () => AbortSignal.timeout(RPC_TIMEOUT_MS);
-  const current = await db.from("store_settings").select("*").limit(1).abortSignal(deadline()).maybeSingle();
-  if (current.error) {
-    throw new Error(errorText(current.error));
-  }
-  const row = asRecord(current.data);
-  if (!row) {
-    throw new Error(describeSettingsError({ code: "PGRST202" }));
-  }
-  const write = (values: SettingsPatch) => db.from("store_settings").update(values).eq("id", row.id).select("id").abortSignal(deadline());
+const deadline = () => AbortSignal.timeout(RPC_TIMEOUT_MS);
 
-  const { setup_completed: completed, ...values } = patch;
-  const columns = toSettingsColumns(values, row);
-  const steps: SettingsPatch[] = [];
-  if (Object.keys(columns).length > 0) {
-    steps.push(columns);
-  }
-  // Marked only once the values above are stored.
-  if (completed === true && "setup_completed" in row) {
-    steps.push({ setup_completed: true });
-  }
-  for (const step of steps) {
-    let result = await write(step);
-    if (result.error?.code === "23502") {
-      result = await write(Object.fromEntries(Object.entries(step).map(([key, value]) => [key, value ?? ""])));
-    }
-    if (result.error) {
+function failure(response: RemoteResponse): WriteOutcome {
+  return {
+    ok: false,
+    error: errorText(response.error),
+    missing: response.error?.code === "PGRST202",
+    transient: isTransient(response),
+  };
+}
+
+const remoteSettings: SettingsRemote = {
+  async read() {
+    const result = await fetchSettingsRow(createSyncClient(), "*", { signal: deadline() });
+    if (result.error && isTransient(result)) {
       throw new Error(errorText(result.error));
     }
-    if (!result.data?.length) {
-      throw new Error(describeSettingsError({ code: "42501" }));
+    return result.error ? null : result.data;
+  },
+  async sync(payload) {
+    const response = await createClient()
+      .rpc("upsert_store_settings_sync", { p_payload: payload as Json })
+      .abortSignal(deadline());
+    if (response.error) {
+      return failure(response);
     }
-  }
-}
-
-async function upsertSettings(patch: SettingsPatch): Promise<void> {
-  const supabase = createClient();
-  const { data, error } = await supabase
-    .rpc("upsert_store_settings_sync", { p_payload: toSettingsPayload(patch) as Json })
-    .abortSignal(AbortSignal.timeout(RPC_TIMEOUT_MS));
-  if (error?.code === "PGRST202") {
-    await updateSettingsRow(patch);
-    return;
-  }
-  if (error) {
-    throw new Error(errorText(error));
-  }
-  const body = asRecord(Array.isArray(data) ? data[0] : data);
-  if (data === false || body?.ok === false || body?.success === false || (body?.error && body.ok !== true)) {
-    throw new Error(envelopeError(body ?? data));
-  }
-}
+    const data = response.data;
+    const body = asRecord(Array.isArray(data) ? data[0] : data);
+    if (data === false || body?.ok === false || body?.success === false || (body?.error && body.ok !== true)) {
+      return { ok: false, error: envelopeError(body ?? data) };
+    }
+    return { ok: true };
+  },
+  async update(row, columns) {
+    const values = "updated_at" in row ? { ...columns, updated_at: nextSettingsTime(row.updated_at) } : columns;
+    const write = (next: SettingsPatch) =>
+      createSyncClient().from("store_settings").update(next).eq("id", settingsRowId(row)).select("id").abortSignal(deadline());
+    let result = await write(values);
+    if (result.error?.code === "23502") {
+      result = await write(Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value ?? ""])));
+    }
+    if (result.error) {
+      return failure(result);
+    }
+    return result.data?.length ? { ok: true } : { ok: false, error: describeSettingsError({ code: "42501" }) };
+  },
+};
 
 // A logo chosen during onboarding is uploaded once the admin session exists.
 let pendingLogo: File | null = null;
 let uploadedLogo: string | null = null;
 
-async function writeDatabase(patch: SettingsPatch): Promise<void> {
+async function writeDatabase(patch: SettingsPatch, record: LocalSettingsRecord): Promise<SettingsWriteResult> {
   if (pendingAdmin) {
     await createAdmin(pendingAdmin);
     pendingAdmin = null;
@@ -193,8 +187,14 @@ async function writeDatabase(patch: SettingsPatch): Promise<void> {
     uploadedLogo = uploaded.url;
     patch.logo_url = uploaded.url;
   }
-  await upsertSettings(patch);
-  forgetSettingsRow();
+  try {
+    return await writeRemoteSettings(remoteSettings, patch, {
+      saved: record.settings,
+      completed: record.setup_completed && readPosSession()?.user.role === "admin",
+    });
+  } finally {
+    forgetSettingsRow();
+  }
 }
 
 function withUploadedLogo(record: LocalSettingsRecord): LocalSettingsRecord {
@@ -232,17 +232,32 @@ function refreshCaches(patch: SettingsPatch): void {
   }
 }
 
-async function settle(saved: LocalSettingsRecord, dbError: string | null): Promise<void> {
+const remoteTime = (row: SettingsPatch | null) => (typeof row?.updated_at === "string" ? row.updated_at : null);
+
+async function settle(saved: LocalSettingsRecord, dbError: string | null, written?: SettingsWriteResult): Promise<void> {
   const record = withUploadedLogo(saved);
+  const row = written?.row ?? null;
+  const retained = { ...record.retained };
+  if (written) {
+    for (const key of Object.keys(record.pending)) {
+      delete retained[key];
+    }
+    Object.assign(retained, written.retained);
+  }
+  const kept = Object.fromEntries(Object.entries(retained).map(([key, entry]) => [key, entry.value]));
+  const syncedAt = remoteTime(row);
   try {
     await writeLocalSettings({
       ...record,
+      settings: row ? { ...record.settings, ...settingsSnapshot(row), ...kept } : record.settings,
       pending: dbError === null ? {} : record.pending,
-      setup_completed: record.setup_completed || (dbError === null && record.pending.setup_completed === true),
+      setup_completed: record.setup_completed || row?.setup_completed === true || (dbError === null && record.pending.setup_completed === true),
       pending_db_sync: dbError !== null,
       db_error: dbError,
       session: sessionSnapshot() ?? record.session,
-      updated_at: new Date().toISOString(),
+      updated_at: syncedAt ?? record.updated_at,
+      remote_updated_at: syncedAt ?? record.remote_updated_at ?? null,
+      retained,
     });
   } catch (cause) {
     // A stale pending flag only causes the same values to be sent again.
@@ -269,7 +284,6 @@ export function saveStoreAndAdminDualWrite({
   }
 
   return enqueue(async (): Promise<DualWriteResult> => {
-    const patch = compact(settings);
     if (adminUser) {
       const same =
         pendingAdmin?.attempted &&
@@ -284,6 +298,7 @@ export function saveStoreAndAdminDualWrite({
 
     const stored = await hydrateLocalSettings();
     const previous = stored && !adminUser && isAbandonedSetup(stored) ? null : stored;
+    const patch = guardSettingsPatch(compact(settings), previous?.settings ?? {});
     const pending = { ...(previous?.pending_db_sync ? previous.pending : {}), ...patch };
     const record: LocalSettingsRecord = {
       settings: { ...previous?.settings, ...patch },
@@ -292,17 +307,19 @@ export function saveStoreAndAdminDualWrite({
       db_error: null,
       setup_completed: previous?.setup_completed === true || (!adminUser && patch.setup_completed !== true),
       session: sessionSnapshot(),
-      updated_at: new Date().toISOString(),
+      updated_at: nextSettingsTime(previous?.updated_at, previous?.remote_updated_at),
+      remote_updated_at: previous?.remote_updated_at ?? null,
+      retained: previous?.retained ?? {},
     };
 
     const writeLocal = async () => {
       const writing = writeLocalSettings(record);
-      refreshCaches(patch);
+      refreshCaches({ ...patch, updated_at: record.updated_at });
       await writing;
     };
 
     const [local] = await Promise.allSettled([writeLocal()]);
-    const [db] = await Promise.allSettled([writeDatabase({ ...pending })]);
+    const [db] = await Promise.allSettled([writeDatabase({ ...pending }, record)]);
     const adminPending = pendingAdmin !== null;
     if (patch.setup_completed === true && db.status === "fulfilled") {
       markLocalSetupFlag(true);
@@ -312,7 +329,7 @@ export function saveStoreAndAdminDualWrite({
     if (dbError !== null) {
       console.warn("settings database write failed", dbError);
     }
-    await settle(record, dbError);
+    await settle(record, dbError, db.status === "fulfilled" ? db.value : undefined);
     if (!adminUser || !adminPending) {
       emitSyncEvent("settings");
     }
@@ -332,23 +349,58 @@ export function saveStoreAndAdminDualWrite({
   });
 }
 
-/** Reads the settings from the database and brings this device's copy in line. */
+/** Brings this device's copy in line with `row`, keeping whichever is newer. */
+async function reconcileLocal(row: SettingsPatch, record: LocalSettingsRecord | null): Promise<LocalSettingsRecord> {
+  const session = sessionSnapshot();
+  const base: LocalSettingsRecord =
+    record && !isAbandonedSetup(record)
+      ? record
+      : {
+          settings: {},
+          pending: {},
+          pending_db_sync: false,
+          db_error: null,
+          setup_completed: false,
+          session,
+          updated_at: remoteTime(row) ?? new Date(0).toISOString(),
+          remote_updated_at: null,
+        };
+  const merged = reconcileSettings(row, base, session?.role === "admin");
+  const pendingSync = Object.keys(merged.pending).length > 0;
+  const next: LocalSettingsRecord = {
+    settings: merged.settings,
+    pending: merged.pending,
+    pending_db_sync: pendingSync,
+    db_error: pendingSync ? base.db_error : null,
+    setup_completed: merged.setup_completed,
+    session: session ?? base.session,
+    updated_at: merged.updated_at,
+    remote_updated_at: remoteTime(row),
+    retained: merged.retained,
+  };
+  const strip = (value: LocalSettingsRecord | null) =>
+    JSON.stringify(value && { ...value, retained: value.retained ?? {}, instance: undefined });
+  if (strip(next) !== strip(record)) {
+    try {
+      await writeLocalSettings(next);
+    } catch (cause) {
+      console.warn("settings copy not refreshed", errorText(cause));
+    }
+  }
+  return next;
+}
+
+/** Reads the settings from the database and merges them with this device's copy. */
 export function pullStoreSettings(): Promise<LiveStoreSettings | null> {
   return enqueue(async () => {
     const [row, record] = await Promise.all([readSettingsRow(createClient()), hydrateLocalSettings()]);
     if (!row) {
       return null;
     }
-    if (record && !pendingAdmin) {
-      const next: LocalSettingsRecord = isAbandonedSetup(record)
-        ? { ...record, settings: {}, pending: {}, pending_db_sync: false, db_error: null, session: sessionSnapshot() }
-        : { ...record, settings: { ...mergeRemoteSettings(record.settings, row), ...record.pending } };
-      if (JSON.stringify(next) !== JSON.stringify(record)) {
-        try {
-          await writeLocalSettings({ ...next, updated_at: new Date().toISOString() });
-        } catch (cause) {
-          console.warn("settings copy not refreshed", errorText(cause));
-        }
+    if (!pendingAdmin) {
+      const next = await reconcileLocal(row, record);
+      if (next.pending_db_sync && !record?.pending_db_sync) {
+        void flushPendingSettings().catch((cause: unknown) => console.warn("settings repair failed", errorText(cause)));
       }
     }
     return mapSettingsRow(row);
@@ -368,7 +420,7 @@ let flushing: Promise<DualWriteResult | null> | null = null;
 /** Sends unsynced changes. Resolves to null when there was nothing to send. */
 export function flushPendingSettings(): Promise<DualWriteResult | null> {
   flushing ??= enqueue(async (): Promise<DualWriteResult | null> => {
-    const record = await hydrateLocalSettings();
+    let record = await hydrateLocalSettings();
     if (!record?.pending_db_sync) {
       return null;
     }
@@ -377,8 +429,19 @@ export function flushPendingSettings(): Promise<DualWriteResult | null> {
       return null;
     }
 
+    let written: SettingsWriteResult;
     try {
-      await writeDatabase({ ...record.pending });
+      if (!pendingAdmin) {
+        const row = await remoteSettings.read();
+        if (row) {
+          record = await reconcileLocal(row, record);
+        }
+        if (!record.pending_db_sync && !pendingLogo) {
+          emitSyncEvent("settings");
+          return null;
+        }
+      }
+      written = await writeDatabase({ ...record.pending }, record);
     } catch (cause) {
       const dbError = errorText(cause);
       if (dbError !== record.db_error || uploadedLogo || record.session?.id === null) {
@@ -387,7 +450,7 @@ export function flushPendingSettings(): Promise<DualWriteResult | null> {
       return { status: "local_only", dbError, adminPending: pendingAdmin !== null };
     }
 
-    await settle(record, null);
+    await settle(record, null, written);
     if (record.pending.setup_completed === true) {
       markLocalSetupFlag(true);
     }

@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Check,
@@ -35,6 +35,7 @@ import { ThemeSwitcher } from "@/components/settings/ThemeSwitcher";
 import { UsersSettingsPanel } from "@/components/settings/UsersSettingsPanel";
 import {
   loadStoreSettings,
+  validateStoreSettings,
   withSettingsDefaults,
   type DiscountMode,
   type LiveStoreSettings,
@@ -42,6 +43,7 @@ import {
 } from "@/lib/data/settings";
 import { describeDualWrite, saveStoreAndAdminDualWrite } from "@/lib/dual-write-settings";
 import { MAX_ACTIVITY_LENGTH, MAX_RECEIPT_COPIES } from "@/lib/settings/options";
+import { changedSettings } from "@/lib/settings/reconcile";
 import { uploadStoreLogo } from "@/lib/uploads/upload-logo";
 import { createClient } from "@/lib/supabase/client";
 import { writeModuleCache } from "@/lib/cache/session-cache";
@@ -103,6 +105,8 @@ export function SettingsWorkspace({
   const { profile } = useAppSync();
   const [tab, setTab] = useState<SettingsTab>(() => resolveSettingsTab(initialTab));
   const [form, setForm] = useState(() => withSettingsDefaults(initial));
+  const loaded = useRef(form);
+  const saving = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -111,7 +115,11 @@ export function SettingsWorkspace({
   const refresh = useCallback(async () => {
     try {
       const next = await loadStoreSettings(createClient());
+      if (next.uninitialized && loaded.current.store_name && !loaded.current.uninitialized) {
+        return;
+      }
       writeModuleCache("settings", next);
+      loaded.current = next;
       setForm(next);
     } catch {
       setError("تعذر تحديث إعدادات المتجر.");
@@ -125,25 +133,47 @@ export function SettingsWorkspace({
   useDomainSync(["settings"], refresh);
 
   async function persist(settings: StoreSettingsUpdate) {
-    const feedback = describeDualWrite(await saveStoreAndAdminDualWrite({ settings }));
+    const result = await saveStoreAndAdminDualWrite({ settings });
+    if (result.status !== "failed") {
+      loaded.current = { ...loaded.current, ...settings } as LiveStoreSettings;
+    }
+    const feedback = describeDualWrite(result);
     setError(feedback.error ?? null);
     setSuccess(feedback.success ?? null);
   }
 
   async function save(event: FormEvent<HTMLFormElement>, settings: StoreSettingsUpdate) {
     event.preventDefault();
-    if (pending) {
+    if (saving.current) {
       return;
     }
 
-    setPending(true);
     setError(null);
     setSuccess(null);
+    if (!loaded.current.store_name || loaded.current.uninitialized) {
+      setError("لم تُحمَّل إعدادات المتجر بعد. تحقق من الاتصال ثم أعد المحاولة.");
+      void refresh();
+      return;
+    }
+    const { changes, error: erased } = changedSettings(settings, loaded.current);
+    const invalid = validateStoreSettings(changes);
+    if (invalid || erased) {
+      setError(invalid ?? erased);
+      return;
+    }
+    if (Object.keys(changes).length === 0) {
+      setSuccess("لا توجد تغييرات للحفظ.");
+      return;
+    }
+
+    saving.current = true;
+    setPending(true);
     try {
-      await persist(settings);
+      await persist(changes);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "تعذر حفظ الإعدادات.");
     } finally {
+      saving.current = false;
       setPending(false);
     }
   }

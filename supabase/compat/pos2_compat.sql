@@ -155,9 +155,21 @@ ALTER TABLE public.store_settings
   ADD COLUMN IF NOT EXISTS low_stock_alert_enabled boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS show_sku_on_receipt boolean;
 
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+
+-- Every read and write addresses the row with id 'default'.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.store_settings WHERE id::text = 'default') THEN
+    UPDATE public.store_settings SET id = 'default'
+    WHERE ctid = (SELECT ctid FROM public.store_settings ORDER BY setup_completed DESC NULLS LAST, updated_at DESC NULLS LAST LIMIT 1);
+  END IF;
+END
+$$;
+
 INSERT INTO public.store_settings (id, store_name, setup_completed)
 SELECT 'default', 'متجر المنظومة', false
-WHERE NOT EXISTS (SELECT 1 FROM public.store_settings);
+WHERE NOT EXISTS (SELECT 1 FROM public.store_settings WHERE id::text = 'default');
 
 UPDATE public.store_settings st SET
   currency_code = COALESCE(st.currency_code, pos_private.currency_code(to_jsonb(st) ->> 'currency')),
@@ -655,9 +667,11 @@ BEGIN
   FOR v_fn IN
     SELECT p.oid::regprocedure AS signature, p.proname FROM pg_proc p
     WHERE p.pronamespace = 'public'::regnamespace
-      AND p.proname IN ('authenticate_pos_user', 'create_pos_user', 'list_pos_users', 'update_pos_user', 'has_pos_users')
+      AND p.proname IN ('authenticate_pos_user', 'create_pos_user', 'list_pos_users', 'update_pos_user', 'has_pos_users',
+                        'upsert_store_settings_sync')
   LOOP
     IF obj_description(v_fn.signature::oid, 'pg_proc') = 'pos2_compat'
+       OR (v_fn.proname = 'upsert_store_settings_sync' AND to_regprocedure('pos_private.patch_settings(jsonb)') IS NOT NULL)
        OR EXISTS (SELECT 1 FROM pg_proc q WHERE q.pronamespace = 'pos_private'::regnamespace AND q.proname = v_fn.proname) THEN
       EXECUTE format('DROP FUNCTION %s', v_fn.signature);
     ELSE
@@ -852,13 +866,24 @@ $$;
 CREATE OR REPLACE FUNCTION public.get_setup_status()
 RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   SELECT jsonb_build_object(
-    'setup_completed', COALESCE((SELECT setup_completed FROM public.store_settings LIMIT 1), false),
+    'setup_completed', COALESCE((SELECT setup_completed FROM public.store_settings WHERE id::text = 'default'), false),
     'recreate_admin', false, 'has_admin', pos_private.has_admin());
 $$;
 
 CREATE OR REPLACE FUNCTION public.get_public_store_branding()
 RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-  SELECT jsonb_build_object('name', store_name, 'logo_url', NULLIF(btrim(logo_url), '')) FROM public.store_settings LIMIT 1;
+  SELECT jsonb_build_object('name', store_name, 'logo_url', NULLIF(btrim(logo_url), '')) FROM public.store_settings WHERE id::text = 'default';
+$$;
+
+-- Empty values and the placeholders a new database starts with.
+CREATE OR REPLACE FUNCTION pos_private.is_blank_setting(p_key text, p_value text)
+RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN COALESCE(btrim(p_value), '') = '' THEN true
+    WHEN p_key = 'store_name' THEN lower(btrim(p_value)) IN ('متجري', 'متجر', 'متجر المنظومة', 'my store', 'store', 'default')
+    WHEN p_key = 'business_activity' THEN lower(btrim(p_value)) = 'general'
+    ELSE false
+  END;
 $$;
 
 CREATE OR REPLACE FUNCTION pos_private.patch_settings(p_values jsonb)
@@ -866,15 +891,24 @@ RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   v_columns text;
   v_values jsonb;
+  v_all jsonb := p_values;
 BEGIN
+  -- The original columns stay in step with the app's columns.
+  IF p_values ? 'business_activity' THEN
+    v_all := v_all || jsonb_build_object('activity_type', COALESCE(NULLIF(btrim(p_values ->> 'business_activity'), ''), 'general'));
+  END IF;
+  IF p_values ->> 'currency_code' IS NOT NULL THEN
+    v_all := v_all || jsonb_build_object('currency', p_values ->> 'currency_code');
+  END IF;
   -- Text columns that cannot hold NULL keep an empty string.
   SELECT string_agg(format('%I', attname), ', '),
-         p_values || COALESCE(jsonb_object_agg(attname, '') FILTER (WHERE attnotnull AND atttypid = 'text'::regtype
-                                                                  AND p_values -> attname::text = 'null'::jsonb), '{}'::jsonb)
+         v_all || COALESCE(jsonb_object_agg(attname, '') FILTER (WHERE attnotnull AND atttypid = 'text'::regtype
+                                                               AND v_all -> attname::text = 'null'::jsonb), '{}'::jsonb)
   INTO v_columns, v_values FROM pg_attribute
-  WHERE attrelid = 'public.store_settings'::regclass AND attnum > 0 AND NOT attisdropped AND p_values ? attname::text;
+  WHERE attrelid = 'public.store_settings'::regclass AND attnum > 0 AND NOT attisdropped AND attname <> 'id'
+    AND v_all ? attname::text;
   IF v_columns IS NOT NULL THEN
-    EXECUTE format('UPDATE public.store_settings SET (%s) = (SELECT %s FROM jsonb_populate_record(NULL::public.store_settings, $1)) WHERE true',
+    EXECUTE format('UPDATE public.store_settings SET (%s) = (SELECT %s FROM jsonb_populate_record(NULL::public.store_settings, $1)) WHERE id::text = ''default''',
                    v_columns, v_columns) USING v_values;
   END IF;
 END;
@@ -883,23 +917,62 @@ $$;
 CREATE OR REPLACE FUNCTION public.upsert_store_settings_sync(p_payload jsonb)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
+  v_input jsonb := p_payload;
   v_values jsonb;
   v_old jsonb;
+  v_key text;
+  v_alias text;
+  v_updated timestamptz;
 BEGIN
   PERFORM pos_private.actor(true);
   IF p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object' OR octet_length(p_payload::text) > 50000 THEN
     RAISE EXCEPTION 'بيانات الإعدادات غير صالحة';
   END IF;
 
+  INSERT INTO public.store_settings (id, store_name, setup_completed)
+  SELECT 'default', 'متجر المنظومة', false
+  WHERE NOT EXISTS (SELECT 1 FROM public.store_settings WHERE id::text = 'default')
+  ON CONFLICT DO NOTHING;
+  SELECT to_jsonb(st) INTO v_old FROM public.store_settings st WHERE st.id::text = 'default' FOR UPDATE;
+
+  FOR v_key, v_alias IN SELECT * FROM (VALUES
+    ('store_name', 'name'), ('business_activity', 'activity_type'), ('business_activity', 'business_category'),
+    ('currency_code', 'currency'), ('default_discount_type', 'default_discount_mode'),
+    ('session_lock_minutes', 'auto_lock_minutes'), ('show_sku_on_receipt', 'show_barcode_on_receipt')
+  ) AS t(k, a) LOOP
+    IF p_payload ? v_alias AND (NOT v_input ? v_key
+       OR (v_key IN ('store_name', 'business_activity', 'currency_code')
+           AND pos_private.is_blank_setting(v_key, v_input ->> v_key)
+           AND NOT pos_private.is_blank_setting(v_key, p_payload ->> v_alias))) THEN
+      v_input := v_input || jsonb_build_object(v_key, CASE
+        WHEN v_key = 'currency_code' AND NOT pos_private.is_blank_setting(v_key, p_payload ->> v_alias)
+          THEN to_jsonb(pos_private.currency_code(p_payload ->> v_alias))
+        WHEN v_key = 'default_discount_type'
+          THEN to_jsonb(CASE WHEN p_payload ->> v_alias IN ('percent', 'percentage') THEN 'percent' ELSE 'amount' END)
+        ELSE p_payload -> v_alias END);
+    END IF;
+  END LOOP;
+
   SELECT COALESCE(jsonb_object_agg(key, CASE WHEN jsonb_typeof(value) = 'string' AND btrim(value #>> '{}') = ''
                                              THEN 'null'::jsonb ELSE value END), '{}'::jsonb)
-  INTO v_values FROM jsonb_each(p_payload)
+  INTO v_values FROM jsonb_each(v_input)
   WHERE key = ANY (ARRAY['store_name', 'currency_code', 'locale', 'timezone', 'logo_url', 'phone', 'address',
     'tax_rate', 'tax_enabled', 'receipt_header', 'receipt_footer', 'invoice_prefix', 'invoice_header', 'invoice_footer',
     'show_discount_on_invoice', 'show_tax_on_invoice', 'auto_print_receipt', 'default_discount_type',
     'low_stock_threshold', 'low_stock_alert_enabled', 'barcode_prefix', 'session_lock_minutes', 'enabled_routes',
     'hardware_config', 'theme_palette', 'theme_accent', 'color_mode', 'business_activity', 'rounding_rule',
     'receipt_copies', 'show_sku_on_receipt']);
+
+  -- Saved identity values are never replaced by empty or placeholder ones.
+  FOREACH v_key IN ARRAY ARRAY['store_name', 'business_activity', 'phone', 'address', 'currency_code'] LOOP
+    IF v_values ? v_key AND pos_private.is_blank_setting(v_key, v_values ->> v_key)
+       AND (v_key IN ('store_name', 'currency_code') OR NOT pos_private.is_blank_setting(v_key, v_old ->> v_key)) THEN
+      v_values := v_values - v_key;
+    END IF;
+  END LOOP;
+  IF pos_private.is_blank_setting('business_activity', v_values ->> 'business_activity') AND v_values ? 'business_activity' THEN
+    v_values := v_values || '{"business_activity":null}'::jsonb;
+  END IF;
 
   IF v_values ? 'store_name' AND char_length(btrim(COALESCE(v_values ->> 'store_name', ''))) NOT BETWEEN 1 AND 120 THEN
     RAISE EXCEPTION 'أدخل اسم المتجر';
@@ -920,25 +993,26 @@ BEGIN
     RAISE EXCEPTION 'رابط الشعار غير صالح';
   END IF;
 
-  SELECT to_jsonb(st) INTO v_old FROM public.store_settings st LIMIT 1 FOR UPDATE;
   BEGIN
     PERFORM pos_private.patch_settings(v_values);
   EXCEPTION WHEN check_violation OR not_null_violation OR data_exception THEN
     RAISE EXCEPTION 'إحدى قيم الإعدادات خارج الحدود المسموحة';
   END;
 
-  -- Only after the values above were stored, and in the same transaction.
+  -- Only after the values above were stored, and in the same transaction. Never cleared here.
   IF p_payload -> 'setup_completed' = 'true'::jsonb THEN
-    UPDATE public.store_settings SET setup_completed = true WHERE true;
+    UPDATE public.store_settings SET setup_completed = true WHERE id::text = 'default' AND setup_completed IS NOT TRUE;
   END IF;
 
   IF v_values <> '{}'::jsonb THEN
     PERFORM pos_private.audit('settings_update', 'store_settings', v_old ->> 'id',
       (SELECT jsonb_object_agg(k, v_old -> k) FROM jsonb_object_keys(v_values) k), v_values);
   END IF;
-  RETURN jsonb_build_object('ok', true);
+  SELECT updated_at INTO v_updated FROM public.store_settings WHERE id::text = 'default';
+  RETURN jsonb_build_object('ok', true, 'id', 'default', 'updated_at', v_updated);
 END;
 $$;
+COMMENT ON FUNCTION public.upsert_store_settings_sync(jsonb) IS 'pos2_compat';
 
 CREATE OR REPLACE FUNCTION pos_private.store_snapshot()
 RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
@@ -947,7 +1021,7 @@ RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $
     'phone', NULLIF(btrim(phone), ''), 'address', NULLIF(btrim(address), ''), 'receipt_header', receipt_header, 'invoice_header', invoice_header,
     'receipt_footer', receipt_footer, 'invoice_footer', COALESCE(NULLIF(btrim(invoice_footer), ''), receipt_footer),
     'tax_rate', CASE WHEN tax_enabled THEN COALESCE(tax_rate, 0) ELSE 0 END)
-  FROM public.store_settings LIMIT 1;
+  FROM public.store_settings WHERE id::text = 'default';
 $$;
 
 CREATE OR REPLACE FUNCTION pos_private.freeze(p_type text, p_key text, p_snapshot jsonb DEFAULT NULL)
@@ -1331,7 +1405,7 @@ BEGIN
       v_rate := LEAST(1, GREATEST(0, (v_snapshot ->> 'tax_rate')::numeric));
     END IF;
   END IF;
-  SELECT COALESCE(NULLIF(btrim(invoice_prefix), ''), 'INV-') INTO v_prefix FROM public.store_settings LIMIT 1;
+  SELECT COALESCE(NULLIF(btrim(invoice_prefix), ''), 'INV-') INTO v_prefix FROM public.store_settings WHERE id::text = 'default';
 
   INSERT INTO public.sales (id, idempotency_key, client_sync_id, invoice_number, customer_id, shift_id, cashier_id,
     subtotal, discount, tax, total, paid_amount, remaining_amount, payment_method, status, store_snapshot, created_at)

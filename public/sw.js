@@ -2,9 +2,9 @@
 const INSTANCE_PARAM = new URL(self.location.href).searchParams.get("instance") || "";
 const INSTANCE_KEY = /^[a-z0-9_-]{1,200}$/.test(INSTANCE_PARAM) ? INSTANCE_PARAM : "";
 const CACHE_PREFIX = `${INSTANCE_KEY}:manzuma-`;
-const SHELL_CACHE = `${CACHE_PREFIX}shell-v3`;
-const STATIC_CACHE = `${CACHE_PREFIX}static-v3`;
-const MEDIA_CACHE = `${CACHE_PREFIX}media-v3`;
+const SHELL_CACHE = `${CACHE_PREFIX}shell-v4`;
+const STATIC_CACHE = `${CACHE_PREFIX}static-v4`;
+const MEDIA_CACHE = `${CACHE_PREFIX}media-v4`;
 
 /** Without an instance key the worker stays passive so it never shares caches. */
 function on(type, handler) {

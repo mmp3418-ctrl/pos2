@@ -85,6 +85,7 @@ test("unsynced settings override the database until they are sent", () => {
     business_activity: null,
     name: "أ",
     business_category: "",
+    activity_type: "general",
   });
 });
 
