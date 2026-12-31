@@ -3,8 +3,8 @@ import { adaptColumns } from "@/lib/offline/columns";
 import { remapItem } from "@/lib/offline/ids";
 import type { OperationPayloads, SyncItem } from "@/lib/offline/operations";
 import type { Outcome } from "@/lib/offline/queue";
-import { asFields, compactShiftArgs, confirmsWrite, isBrokenFunction, isDuplicateAnswer, rpcBody, rpcRejection, saleAnswer, saleExplicitArgs, salePayload, saleStatus, shiftAnswer, shiftPayload } from "@/lib/offline/rpc-contracts";
-import { deadline, describeRemoteError, isTransient, isUnavailableRpc, mayHaveApplied, observe, type RemoteResponse } from "@/lib/offline/remote";
+import { asFields, compactShiftArgs, confirmsWrite, installedShiftArgs, isBrokenFunction, isDuplicateAnswer, rpcBody, rpcRejection, saleAnswer, saleExplicitArgs, salePayload, saleStatus, shiftAnswer, shiftPayload } from "@/lib/offline/rpc-contracts";
+import { deadline, describeConstraintError, describeRemoteError, isTransient, isUnavailableRpc, mayHaveApplied, observe, type RemoteResponse } from "@/lib/offline/remote";
 import type { MirrorMeta } from "@/lib/offline/store";
 import type { MirroredTable } from "@/lib/offline/tables";
 import { createSyncClient } from "@/lib/supabase/client";
@@ -40,7 +40,115 @@ function failure(response: RemoteResponse, keyed = true): Stop {
     return new Stop({ status: "retry", error: SESSION_EXPIRED, final: true });
   }
   console.warn("sync rejected", code, response.error?.message);
-  return new Stop({ status: code === "23505" ? "conflict" : "failed", error: describeRemoteError(response.error, FAILED) });
+  return new Stop({ status: code === "23505" ? "conflict" : "failed", error: describeConstraintError(response.error, describeRemoteError(response.error, FAILED)) });
+}
+
+/** Accepts a shift only when it belongs to this cashier, and records a missing owner. */
+async function ownedShift(id: string, p: OperationPayloads["shift_open"]): Promise<string | null> {
+  const shift = (await findRow("shifts", id).catch(() => null)) ?? (await findShiftByKey(p.id));
+  if (!shift) {
+    return claimShiftOwner(id, p.user_id);
+  }
+  const owner = shiftOwner(shift);
+  if (owner && owner !== p.user_id) {
+    return null;
+  }
+  if (!owner && shift.client_sync_id !== p.id && shift.id !== p.id) {
+    return null;
+  }
+  return claimShiftOwner(String(shift.id), p.user_id);
+}
+
+async function claimShiftOwner(id: string, owner: string): Promise<string> {
+  const shift = await findRow("shifts", id);
+  if (!shift) {
+    try {
+      await update("shifts", id, { opened_by: owner, cashier_id: owner });
+    } catch (error) {
+      console.warn("shift owner could not be written yet", error instanceof Stop ? error.outcome : error);
+    }
+    return id;
+  }
+  const current = shiftOwner(shift);
+  if (current && current !== owner) {
+    throw new Stop({ status: "failed", error: "توجد وردية مفتوحة لمستخدم آخر." });
+  }
+  if (!current) {
+    await update("shifts", id, { opened_by: owner, cashier_id: owner });
+  }
+  return id;
+}
+
+/** Opens a shift through the unambiguous RPC, then the explicit overload, then a direct row write. */
+async function syncOpenedShift(p: OperationPayloads["shift_open"], full: boolean): Promise<string> {
+  const preferred = await rpc("upsert_shift_sync", shiftPayload({
+    id: p.id, clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash, openedAt: p.opened_at,
+  }));
+  if (!preferred.error) {
+    if (full) {
+      confirmed(preferred.data);
+    } else {
+      accepted(preferred.data);
+    }
+    const opened = await ownedShift(shiftAnswer(preferred.data) ?? p.id, p);
+    if (opened) {
+      return opened;
+    }
+  }
+  if (isTransient(preferred)) {
+    return fallbackOpenedShift(p, preferred);
+  }
+  if (!canTryNext(preferred)) {
+    console.error("upsert_shift_sync rejected", preferred.error?.code, preferred.error?.message);
+    throw failure(preferred);
+  }
+
+  const explicit = await rpc("upsert_shift_sync", compactShiftArgs({
+    clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash,
+  }));
+  if (!explicit.error) {
+    accepted(explicit.data);
+    const opened = await ownedShift(shiftAnswer(explicit.data) ?? p.id, p);
+    if (opened) {
+      return opened;
+    }
+  } else if (isTransient(explicit)) {
+    return fallbackOpenedShift(p, explicit);
+  } else if (!canTryNext(explicit)) {
+    console.error("upsert_shift_sync explicit overload rejected", explicit.error?.code, explicit.error?.message);
+    throw failure(explicit);
+  }
+
+  const installed = await rpc("upsert_shift_sync", installedShiftArgs({
+    clientSyncId: p.id, shiftId: p.id, status: "open", openingCash: p.opening_cash,
+  }));
+  if (!installed.error) {
+    accepted(installed.data);
+    const opened = await ownedShift(shiftAnswer(installed.data) ?? p.id, p);
+    if (opened) {
+      return opened;
+    }
+  } else if (isTransient(installed)) {
+    return fallbackOpenedShift(p, installed);
+  } else if (!canTryNext(installed)) {
+    console.error("upsert_shift_sync installed signature rejected", installed.error?.code, installed.error?.message);
+    throw failure(installed);
+  }
+
+  return openShiftLegacy(p);
+}
+
+/** When the RPC is unreachable, write the shift row directly and keep the same client key. */
+async function fallbackOpenedShift(p: OperationPayloads["shift_open"], previous: RemoteResponse): Promise<string> {
+  try {
+    return await openShiftLegacy(p);
+  } catch (error) {
+    if (error instanceof Stop) {
+      throw error;
+    }
+    console.error("opening a shift after a network failure failed", previous.error?.code, previous.error?.message, error);
+    throw failure(previous);
+  }
 }
 
 async function send<T = unknown>(request: PromiseLike<unknown>): Promise<RemoteResponse<T>> {
@@ -208,7 +316,7 @@ async function findShiftByKey(key: string): Promise<Fields | null> {
 async function openShiftLegacy(p: OperationPayloads["shift_open"]): Promise<string> {
   const known = (await findRow("shifts", p.id)) ?? (await findShiftByKey(p.id));
   if (known) {
-    return String(known.id);
+    return claimShiftOwner(String(known.id), p.user_id);
   }
   const open = (await must<Fields[]>(db().from("shifts").select("*").eq("status", "open").limit(200).abortSignal(deadline()))) ?? [];
   const mine = open.find((s) => shiftOwner(s) === p.user_id);
@@ -216,20 +324,27 @@ async function openShiftLegacy(p: OperationPayloads["shift_open"]): Promise<stri
     return String(mine.id);
   }
   if (open.length === 0) {
-    const answer = await rpc("upsert_shift_sync", compactShiftArgs({ clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash }));
-    if (answer.error && !canTryNext(answer)) {
-      throw failure(answer);
-    }
-    if (!answer.error) {
-      accepted(answer.data);
-      const id = shiftAnswer(answer.data);
-      const shift = (id ? await findRow("shifts", id) : null) ?? (await findShiftByKey(p.id));
-      if (shift && shiftOwner(shift) === p.user_id) {
-        return String(shift.id);
+    const candidates = [
+      compactShiftArgs({ clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash }),
+      installedShiftArgs({ clientSyncId: p.id, shiftId: p.id, status: "open", openingCash: p.opening_cash }),
+    ];
+    for (const args of candidates) {
+      const answer = await rpc("upsert_shift_sync", args);
+      if (answer.error && !canTryNext(answer)) {
+        throw failure(answer);
       }
-      if (shift && shiftOwner(shift) === null && shift.client_sync_id === p.id) {
-        await update("shifts", String(shift.id), { opened_by: p.user_id });
-        return String(shift.id);
+      if (!answer.error) {
+        accepted(answer.data);
+        const id = shiftAnswer(answer.data);
+        const shift = (id ? await findRow("shifts", id) : null) ?? (await findShiftByKey(p.id));
+        if (shift && shiftOwner(shift) === p.user_id) {
+          return String(shift.id);
+        }
+        if (shift && shiftOwner(shift) === null && shift.client_sync_id === p.id) {
+          await update("shifts", String(shift.id), { opened_by: p.user_id });
+          return String(shift.id);
+        }
+        break;
       }
     }
   }
@@ -506,21 +621,8 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       return synced(result);
     }
     case "shift_open": {
-      const p = item.payload;
-      const response = await rpc("upsert_shift_sync", shiftPayload({
-        id: p.id, clientSyncId: p.id, owner: p.user_id, status: "open", openingCash: p.opening_cash, openedAt: p.opened_at,
-      }));
-      if (response.error && !canTryNext(response)) {
-        throw failure(response);
-      }
-      if (full) {
-        if (response.error) {
-          throw new Stop({ status: "retry", error: RELOADING });
-        }
-        confirmed(response.data);
-      }
-      const id = response.error ? await openShiftLegacy(p) : (shiftAnswer(accepted(response.data)) ?? p.id);
-      return synced({ shift_id: id }, mapping(p.id, id));
+      const id = await syncOpenedShift(item.payload, full);
+      return synced({ shift_id: id }, mapping(item.payload.id, id));
     }
     case "shift_close": {
       const p = item.payload;

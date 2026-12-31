@@ -113,7 +113,7 @@ export function CartPanel({
   return (
     <aside
       aria-label="السلة"
-      className="@container flex min-h-0 flex-1 flex-col overflow-y-auto bg-white text-sm text-zinc-900 lg:rounded-2xl lg:border lg:border-zinc-200/80 lg:shadow-xs"
+      className="@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white text-sm text-zinc-900 lg:rounded-2xl lg:border lg:border-zinc-200/80 lg:shadow-xs"
     >
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-zinc-200/80 px-5 py-3 [@media(max-height:820px)]:py-2">
         <div className="flex items-center gap-1">

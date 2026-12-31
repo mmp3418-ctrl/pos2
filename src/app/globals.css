@@ -116,7 +116,7 @@
     background-color: var(--background);
   }
 
-  html[data-mode="dark"] .bg-zinc-900\/40 {
+  html[data-mode="dark"] :is(.bg-zinc-900\/40, .bg-zinc-900\/50) {
     background-color: var(--backdrop);
   }
 
@@ -558,6 +558,16 @@ svg.lucide {
 
   .app-overlay {
     box-shadow: var(--shadow-overlay);
+  }
+
+  .pos-workspace {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  .pos-shift-modal {
+    overflow-x: clip;
   }
 
   .choice-tile {

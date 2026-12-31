@@ -65,6 +65,17 @@ export function observe<T extends RemoteResponse>(response: T): T {
   return response;
 }
 
+const CONSTRAINT_CODES = new Set(["23502", "23503", "23505", "23514", "23P01"]);
+
+/** The database text for a constraint failure, otherwise the usual safe message. */
+export function describeConstraintError(error: RemoteError | null, fallback: string): string {
+  const message = (error?.message ?? "").replace(/^.*ERROR:\s*/i, "").trim();
+  if (error?.code && CONSTRAINT_CODES.has(error.code) && message) {
+    return message;
+  }
+  return describeRemoteError(error, fallback);
+}
+
 /** A message safe to show; business rules in the database raise Arabic text. */
 export function describeRemoteError(error: RemoteError | null, fallback: string): string {
   const message = (error?.message ?? "").replace(/^.*ERROR:\s*/i, "").trim();

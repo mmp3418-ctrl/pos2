@@ -15,42 +15,31 @@ export async function loadOpenShift(
   supabase: ShiftClient,
   userId: string,
 ): Promise<{ shift: OpenShiftRow | null; error: string | null }> {
-  const canonical = await supabase
-    .from("shifts")
-    .select("id, opened_at, status")
-    .eq("cashier_id", userId)
-    .eq("status", "open")
-    .order("opened_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (!canonical.error) {
-    return { shift: canonical.data, error: null };
-  }
-
-  if (!isMissingColumn(canonical.error, "cashier_id")) {
-    return { shift: null, error: "تعذر التحقق من حالة الوردية." };
-  }
-
-  const find = (column: string) =>
-    supabase
+  let sawError = false;
+  for (const column of ["cashier_id", "user_id", "opened_by"] as const) {
+    const result = await supabase
       .from("shifts")
       .select("id, opened_at, status")
-      .eq(column as "user_id", userId)
+      .eq(column, userId)
       .eq("status", "open")
       .order("opened_at", { ascending: false })
       .limit(1)
       .maybeSingle();
-  let fallback = await find("user_id");
-  if (fallback.error && isMissingColumn(fallback.error, "user_id")) {
-    fallback = await find("opened_by");
+    if (result.error) {
+      if (!isMissingColumn(result.error, column)) {
+        sawError = true;
+        console.error("loading the open shift failed", column, result.error.code, result.error.message);
+      }
+      continue;
+    }
+    if (result.data) {
+      return { shift: result.data, error: null };
+    }
   }
-
-  if (fallback.error) {
+  if (sawError) {
     return { shift: null, error: "تعذر التحقق من حالة الوردية." };
   }
-
-  return { shift: fallback.data, error: null };
+  return { shift: null, error: null };
 }
 
 export async function openShift(
@@ -77,8 +66,9 @@ export async function openShift(
     if (existing.shift) {
       return existing;
     }
-
-    return { shift: null, error: "تعذر فتح الوردية. حاول مرة أخرى." };
+    const message = canonical.error?.message?.replace(/^.*ERROR:\s*/i, "").trim();
+    console.error("opening a shift failed", canonical.error?.code, canonical.error?.message);
+    return { shift: null, error: message || "تعذر فتح الوردية. حاول مرة أخرى." };
   }
 
   const insert = (column: string) =>
@@ -104,6 +94,7 @@ export async function openShift(
   if (existing.shift) {
     return existing;
   }
-
-  return { shift: null, error: "تعذر فتح الوردية. حاول مرة أخرى." };
+  const message = fallback.error?.message?.replace(/^.*ERROR:\s*/i, "").trim();
+  console.error("opening a shift failed", fallback.error?.code, fallback.error?.message);
+  return { shift: null, error: message || "تعذر فتح الوردية. حاول مرة أخرى." };
 }

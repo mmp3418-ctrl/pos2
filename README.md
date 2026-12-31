@@ -385,7 +385,7 @@ npm run dev
 | العملية | طريقة المزامنة بعد الترحيل 021 |
 | --- | --- |
 | إضافة منتج أو عميل أو مصروف | `upsert` على `client_sync_id`، مع فحص تكرار الباركود في الجهاز والقاعدة |
-| فتح وردية وإغلاقها | `upsert_shift_sync(p_shift)` أولًا، ثم التوقيع الصريح `p_client_sync_id, p_closing_cash, p_notes, p_opened_by, p_opening_cash, p_status` |
+| فتح وردية وإغلاقها | `upsert_shift_sync(p_shift)` أولًا، ثم التوقيع الصريح `p_client_sync_id, p_closing_cash, p_notes, p_opened_by, p_opening_cash, p_status`، ثم توقيع الترحيل `p_client_sync_id, p_shift_id, p_status, p_opening_cash, p_closing_cash, p_notes`، ثم `upsert` مباشر على `shifts` عند غياب الدالة أو التباس التوقيع أو تعذر الشبكة. الوردية تُحفظ محليًا قبل الإرسال، ويُبحث عن المفتوحة عبر `cashier_id` أو `user_id` أو `opened_by`. |
 | البيع | `create_sale_atomic(p_payload)` أولًا، ثم التوقيع الصريح `p_customer_id, p_discount, p_idempotency_key, p_invoice_number, p_items, p_payment_method, p_shift_id, p_total`، وإلا الدوال القديمة |
 | المرتجع والتحصيل وتسوية المخزون | `sync_operation(p_key, p_kind, p_payload)` بالنوع `sale_refund` أو `customer_payment` أو `stock_adjust` |
 | إضافة مورد | `upsert` على `client_sync_id` |

@@ -156,6 +156,25 @@ export function shiftAnswer(data: unknown): string | null {
   return typeof id === "string" && id ? id : null;
 }
 
+/** Arguments of the upsert_shift_sync installed by the POS2 compatibility migration. */
+export function installedShiftArgs(input: {
+  clientSyncId: string;
+  shiftId: string;
+  status: "open" | "closed";
+  openingCash: unknown;
+  closingCash?: unknown;
+  notes?: unknown;
+}): Fields {
+  return {
+    p_client_sync_id: input.clientSyncId,
+    p_shift_id: input.shiftId,
+    p_status: input.status,
+    p_opening_cash: decimal(fixed(input.openingCash)),
+    p_closing_cash: input.status === "closed" ? decimal(fixed(input.closingCash)) : null,
+    p_notes: typeof input.notes === "string" ? input.notes : "",
+  };
+}
+
 /** Arguments of the upsert_shift_sync that ships with the compact schema. */
 export function compactShiftArgs(input: {
   clientSyncId: string;

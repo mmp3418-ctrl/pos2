@@ -52,7 +52,7 @@ export function BarcodeField({
           autoComplete="off"
           placeholder="امسح الباركود"
           onChange={(event) => onChange(event.target.value)}
-          className="app-field min-h-12 pe-10 sm:ps-12 text-end tabular-nums font-medium"
+          className="app-field min-h-12 min-w-0 w-full pe-10 sm:ps-12 text-end tabular-nums font-medium"
         />
         <kbd className="pointer-events-none absolute end-3.5 top-1/2 hidden -translate-y-1/2 text-xs text-zinc-500 sm:block">
           F2

@@ -119,16 +119,16 @@ export function PinnedRail({
   const byId = new Map(products.map((product) => [product.id, product]));
 
   return (
-    <aside aria-label="الأصناف المثبتة" className="app-card flex min-w-0 shrink-0 flex-col gap-2 p-2 lg:w-44">
-      <div className="flex items-center justify-between gap-2 px-1">
-        <h2 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
+    <aside aria-label="الأصناف المثبتة" className="app-card flex min-h-0 min-w-0 shrink-0 flex-col gap-2 overflow-x-clip p-2 lg:w-40 lg:overflow-y-auto xl:w-44">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-1 px-1">
+        <h2 className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-zinc-900">
           <Icon icon={Pin} size="sm" />
-          المثبتة
+          <span>المثبتة</span>
           <span className="tabular-nums font-medium text-zinc-600">
             {state.refs.length}/{PINNED_LIMIT}
           </span>
         </h2>
-        <button type="button" onClick={onEdit} className="min-h-10 rounded-lg px-2 text-sm font-medium text-primary hover:bg-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-900/15">
+        <button type="button" onClick={onEdit} className="min-h-10 shrink-0 rounded-lg px-2 text-sm font-medium text-primary hover:bg-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-900/15">
           تعديل المثبتات
         </button>
       </div>

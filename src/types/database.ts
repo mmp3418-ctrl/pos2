@@ -123,6 +123,7 @@ export type Shift = {
   id: string;
   cashier_id: string;
   user_id?: string;
+  opened_by?: string | null;
   status: ShiftStatus;
   opening_cash: number;
   closing_cash: number | null;

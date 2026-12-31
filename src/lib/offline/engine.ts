@@ -345,7 +345,7 @@ async function stash(build: Build, user: NonNullable<ReturnType<typeof readPosSe
  * the database so a rejection reaches the caller. Returns null when no local
  * copy is available and the caller should use the database directly.
  */
-export async function submitOperation(build: Build, options?: { id?: string; standalone?: boolean; ownFallback?: boolean }): Promise<Submitted | null> {
+export async function submitOperation(build: Build, options?: { id?: string; standalone?: boolean; ownFallback?: boolean; immediate?: boolean }): Promise<Submitted | null> {
   const user = readPosSession()?.user;
   if (!user) {
     return null;
@@ -414,7 +414,9 @@ export async function submitOperation(build: Build, options?: { id?: string; sta
   }
   void requestPersistentStorage();
 
-  if (!isBrowserOffline()) {
+  if (!isBrowserOffline() && options?.immediate) {
+    void flushQueue({ force: true });
+  } else if (!isBrowserOffline()) {
     await Promise.race([flushQueue({ force: true }), wait(WAIT_MS), wentOffline()]);
     const settled = await mutateState((state) => {
       const current = state.queue.find((i) => i.id === id) ?? item;

@@ -1,12 +1,14 @@
 "use client";
 
-import { FormEvent, useCallback, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { LockOpen } from "lucide-react";
 
 import { Icon } from "@/components/ui/Icon";
 import { minorToDecimalString, parseMoneyInput } from "@/lib/money";
 import { loadOpenShift, openCashierShift } from "@/lib/data/shifts";
 import { hasMirror } from "@/lib/offline/mirror";
+import { readQueue } from "@/lib/offline/store";
 import { createClient } from "@/lib/supabase/client";
 import { useDomainSync } from "@/providers/AppSyncProvider";
 import type { Shift } from "@/types/database";
@@ -19,6 +21,7 @@ type ShiftGateProps = {
   initialShift: OpenShift | null;
   onShiftChange: (shift: OpenShift | null) => void;
   onReadyChange?: (ready: boolean) => void;
+  onOpened?: () => void;
 };
 
 export function ShiftGate({
@@ -27,6 +30,7 @@ export function ShiftGate({
   initialShift,
   onShiftChange,
   onReadyChange,
+  onOpened,
 }: ShiftGateProps) {
   const [shift, setShift] = useState<OpenShift | null>(initialShift);
   const known = useRef<OpenShift | null>(initialShift);
@@ -34,6 +38,11 @@ export function ShiftGate({
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isPending, setIsPending] = useState(false);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   const show = useCallback(
     (next: OpenShift | null) => {
@@ -50,7 +59,7 @@ export function ShiftGate({
     const supabase = createClient();
     if (await hasMirror()) {
       const saved = await loadOpenShift(supabase, userId, { localOnly: true });
-      if (!saved.error) {
+      if (!saved.error && saved.shift) {
         show(saved.shift);
       }
     } else if (known.current) {
@@ -59,10 +68,26 @@ export function ShiftGate({
     const { shift: data, error: queryError } = await loadOpenShift(supabase, userId);
 
     if (queryError) {
-      // An unanswered check keeps the shift already known.
       setError(queryError);
       show(known.current);
       return;
+    }
+
+    if (!data) {
+      if (await hasMirror()) {
+        const saved = await loadOpenShift(supabase, userId, { localOnly: true });
+        if (saved.shift) {
+          show(saved.shift);
+          return;
+        }
+      }
+      const pending = (await readQueue().catch(() => [])).some(
+        (item) => item.kind === "shift_open" && item.status !== "synced" && item.status !== "failed" && item.status !== "conflict",
+      );
+      if (pending && known.current) {
+        show(known.current);
+        return;
+      }
     }
 
     setError(null);
@@ -96,40 +121,45 @@ export function ShiftGate({
       );
 
       if (insertError || !data) {
-        setError(insertError ?? "تعذر فتح الوردية. حاول مرة أخرى.");
+        const message = insertError ?? "تعذر فتح الوردية. حاول مرة أخرى.";
+        console.error("open shift failed", message);
+        setError(message);
         return;
       }
 
       show(data);
-    } catch {
-      setError("تعذر فتح الوردية. حاول مرة أخرى.");
+      onOpened?.();
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "تعذر فتح الوردية. حاول مرة أخرى.";
+      console.error("open shift failed", cause);
+      setError(message);
     } finally {
       setIsPending(false);
     }
   }
 
-  if (isLoading || shift) {
+  if (isLoading || shift || !mounted) {
     return null;
   }
 
-  return (
-    <div className="pos-shift-modal fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-zinc-900/40 p-4 pt-[max(1rem,env(safe-area-inset-top))] sm:items-center">
+  return createPortal(
+    <div className="pos-shift-modal fixed inset-0 z-[70] flex items-center justify-center overflow-x-clip overflow-y-auto bg-zinc-900/50 p-4" dir="rtl">
       <section
         role="dialog"
         aria-modal="true"
         aria-labelledby="open-shift-title"
-        className="app-card app-overlay my-6 max-h-[min(90dvh,36rem)] w-full max-w-md overflow-y-auto p-6"
+        className="app-overlay relative z-10 my-auto max-h-[min(90dvh,36rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-zinc-200/80 bg-white p-6 text-zinc-900 shadow-lg"
       >
         <h2 id="open-shift-title" className="text-base font-semibold text-zinc-900">
           فتح وردية جديدة
         </h2>
-        <p className="mt-1.5 text-sm text-zinc-500">
+        <p className="mt-1.5 text-sm text-zinc-600">
           أدخل النقد الموجود في الدرج لبدء البيع.
         </p>
 
         <form className="mt-5 space-y-4" onSubmit={handleOpenShift} noValidate>
           <div className="space-y-2">
-            <label htmlFor="opening-cash" className="block text-sm font-medium">
+            <label htmlFor="opening-cash" className="block text-sm font-medium text-zinc-900">
               رصيد الافتتاح
             </label>
             <input
@@ -139,11 +169,12 @@ export function ShiftGate({
               value={openingCash}
               onChange={(event) => setOpeningCash(event.target.value)}
               className="app-field"
+              autoFocus
             />
           </div>
 
           {error ? (
-            <p role="alert" className="text-sm text-foreground font-medium">
+            <p role="alert" className="text-sm font-medium text-zinc-900">
               {error}
             </p>
           ) : null}
@@ -158,6 +189,7 @@ export function ShiftGate({
           </button>
         </form>
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }

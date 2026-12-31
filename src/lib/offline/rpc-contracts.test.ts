@@ -9,7 +9,7 @@ import { revertEffect } from "@/lib/offline/effects";
 import { normalizeRow } from "@/lib/offline/normalize";
 import { normalizeProductFields, planOperation, type Operation, type OperationPayloads, type SyncItem } from "@/lib/offline/operations";
 import { drainQueue, rebase, recordedRoot, type Outcome } from "@/lib/offline/queue";
-import { isTransient } from "@/lib/offline/remote";
+import { describeConstraintError, isTransient } from "@/lib/offline/remote";
 import { compactShiftArgs, isBrokenFunction, rpcRejection, saleAnswer, saleExplicitArgs, salePayload, saleStatus, saleTotals, shiftAnswer, shiftPayload } from "@/lib/offline/rpc-contracts";
 import { hasAtomicSale, sendOperation } from "@/lib/offline/sender";
 import { emptyTables, type Tables } from "@/lib/offline/tables";
@@ -147,6 +147,17 @@ test("users are created, signed in and listed with their permissions", async () 
   const listed = await listPosUsers(db);
   assert.ok(listed.ok);
   assert.deepEqual(listed.users[0].permissions, permissions);
+});
+
+test("constraint failures keep the database message", () => {
+  assert.equal(
+    describeConstraintError({ code: "23505", message: "duplicate key value violates unique constraint \"shifts_one_open_per_user\"" }, "تعذر الحفظ."),
+    "duplicate key value violates unique constraint \"shifts_one_open_per_user\"",
+  );
+  assert.equal(
+    describeConstraintError({ code: "42501", message: "permission denied" }, "تعذر الحفظ."),
+    "ليست لديك صلاحية تنفيذ هذه العملية في قاعدة البيانات.",
+  );
 });
 
 test("failures reported inside an answer are recognized", () => {
@@ -301,6 +312,22 @@ test("shifts open once and close through the compact upsert_shift_sync", async (
   assert.equal(tables.shifts[0].status, "closed");
   assert.equal(fixed(tables.shifts[0].closing_cash), 60000);
   assert.equal((await send(closeShift("db-s", "k1"))).status, "synced");
+});
+
+test("a shift opens through the installed upsert_shift_sync signature", async () => {
+  tables.shifts = [];
+  tables["shifts:columns"] = [{ id: 1, client_sync_id: 1, opened_by: 1, cashier_id: 1, status: 1, opening_cash: 1 }];
+  functions.upsert_shift_sync = {
+    args: ["p_client_sync_id", "p_shift_id", "p_status", "p_opening_cash", "p_closing_cash", "p_notes", "p_occurred_at"],
+    run: (a) => {
+      tables.shifts.push({ id: a.p_shift_id, client_sync_id: a.p_client_sync_id, opened_by: "u1", cashier_id: "u1", status: "open", opening_cash: a.p_opening_cash });
+      return { shift_id: a.p_shift_id, status: "open" };
+    },
+  };
+  const sent = await sendOperation(openShift("k3"), {});
+  assert.equal(sent.outcome.status, "synced");
+  assert.equal(tables.shifts[0].client_sync_id, "k3");
+  assert.equal(tables.shifts[0].opened_by, "u1");
 });
 
 test("a shift never takes over another user's open shift", async () => {

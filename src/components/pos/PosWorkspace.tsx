@@ -136,6 +136,7 @@ export function PosWorkspace({
   const scale = getCurrencyScale(liveStore.currency_code, liveStore.locale);
   const [shift, setShift] = useState<OpenShift | null>(initialShift);
   const [shiftReady, setShiftReady] = useState(false);
+  const [shiftNotice, setShiftNotice] = useState<string | null>(null);
   const [products, setProducts] = useState(initialProducts);
   const [liveCategories, setLiveCategories] = useState(categories);
   const [items, setItems] = useState<CartItem[]>([]);
@@ -173,6 +174,7 @@ export function PosWorkspace({
   const sync = useOfflineSync();
   const offlineCount = sync.items.filter((item) => item.kind === "sale_complete").length + sync.legacySales;
   const offlineError = sync.items.find((item) => item.kind === "sale_complete" && item.error)?.error ?? null;
+  const shiftSyncError = sync.items.find((item) => item.kind === "shift_open" && item.error)?.error ?? null;
 
   const stockByProductId = useMemo(() => {
     return Object.fromEntries(products.map((product) => [product.id, product.stock_qty]));
@@ -818,9 +820,10 @@ export function PosWorkspace({
         initialShift={initialShift}
         onShiftChange={handleShiftChange}
         onReadyChange={handleShiftReady}
+        onOpened={() => setShiftNotice("تم فتح الوردية.")}
       />
 
-      <div className="pos-workspace flex flex-col gap-5 lg:h-[calc(100dvh-7.5rem)] lg:min-h-[38rem]">
+      <div className="pos-workspace flex min-h-0 min-w-0 flex-col gap-4 overflow-x-clip lg:h-[calc(100dvh-8rem)]">
         <PageHeader
           title="نقطة البيع"
           description={shift ? undefined : shiftReady ? "افتح وردية للمتابعة." : undefined}
@@ -857,14 +860,25 @@ export function PosWorkspace({
           }
         />
 
+        {shiftNotice ? (
+          <p role="status" className="text-sm font-medium text-zinc-900">
+            {shiftNotice}
+          </p>
+        ) : null}
+        {shiftSyncError ? (
+          <p role="alert" className="text-sm font-medium text-zinc-900">
+            {shiftSyncError}
+          </p>
+        ) : null}
+
         {pinNotice ? (
           <p role="alert" className="text-sm font-medium text-zinc-900">
             {pinNotice}
           </p>
         ) : null}
 
-        <div className="grid min-h-0 flex-1 gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(25rem,1fr)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_minmax(28rem,34rem)]">
-          <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:flex-row">
+        <div className="grid min-h-0 min-w-0 flex-1 gap-4 overflow-x-clip lg:grid-cols-[minmax(0,1fr)_minmax(20rem,26rem)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_minmax(22rem,32rem)]">
+          <div className="flex min-h-0 min-w-0 flex-col gap-4 overflow-x-clip lg:flex-row">
           <PinnedRail
             products={products}
             lowStockAt={storeSettings.low_stock_alert_enabled ? storeSettings.low_stock_threshold : null}
@@ -896,7 +910,7 @@ export function PosWorkspace({
             onAddProduct={addProduct}
           />
           </div>
-          <div className="hidden min-h-0 lg:flex">{renderCart()}</div>
+          <div className="hidden min-h-0 min-w-0 lg:flex">{renderCart()}</div>
         </div>
       </div>
 

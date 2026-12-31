@@ -43,10 +43,10 @@ export function ProductCatalog({
   const filters = [{ id: "all", name: "الكل" }, ...categories];
 
   return (
-    <section aria-label="الأصناف" className="@container flex min-h-0 min-w-0 flex-col gap-4">
-      <div className="grid items-start gap-3 @lg:grid-cols-2">
+    <section aria-label="الأصناف" className="@container flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-x-clip">
+      <div className="grid min-w-0 items-start gap-3 @lg:grid-cols-2">
         {barcodeField}
-        <div className="relative">
+        <div className="relative min-w-0">
           <label htmlFor="pos-search" className="sr-only">
             بحث بالاسم أو الباركود
           </label>
@@ -56,7 +56,7 @@ export function ProductCatalog({
             value={search}
             disabled={disabled}
             onChange={(event) => onSearchChange(event.target.value)}
-            className="app-field min-h-12 ps-10 sm:pe-12"
+            className="app-field min-h-12 min-w-0 ps-10 sm:pe-12"
             placeholder="ابحث بالاسم أو الباركود"
           />
           <kbd className="pointer-events-none absolute end-3.5 top-1/2 hidden -translate-y-1/2 text-xs text-zinc-500 sm:block">

@@ -35,11 +35,11 @@ export async function openCashierShift(
       kind: "shift_open",
       payload: { id, user_id: userId, opening_cash: openingCash, opened_at: at },
     }),
-    { standalone: true },
+    { standalone: true, immediate: true },
   );
   if (local) {
-    if (local.item?.kind !== "shift_open") {
-      return { shift: null, error: local.error };
+    if (local.error || local.item?.kind !== "shift_open") {
+      return { shift: null, error: local.error ?? "تعذر فتح الوردية. حاول مرة أخرى." };
     }
     const { id, opened_at } = local.item.payload;
     const synced = local.item.result?.shift_id;
