@@ -185,7 +185,7 @@ function OperationsForm({ settings }: { settings: LiveStoreSettings }) {
       <div className="flex flex-wrap items-center gap-4">
         <button type="submit" disabled={pending} className="btn-primary">
           <Icon icon={Check} />
-          {pending ? "جارٍ الحفظ..." : "حفظ التغييرات"}
+          حفظ التغييرات
         </button>
         <SettingsFeedback error={feedback.error} success={feedback.success} />
       </div>

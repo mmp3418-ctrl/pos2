@@ -760,6 +760,10 @@ export type Database = {
         Args: Record<PropertyKey, never>;
         Returns: Json;
       };
+      reset_pos2_full_except_brand: {
+        Args: Record<PropertyKey, never> | { p_confirmation: string };
+        Returns: Json;
+      };
       complete_purchase: {
         Args: CompletePurchaseArgs;
         Returns: CompletePurchaseResult;

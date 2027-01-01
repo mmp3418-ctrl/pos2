@@ -9,7 +9,7 @@ import { Dialog } from "@/components/ui/Dialog";
 import { Icon } from "@/components/ui/Icon";
 import { countUnsynced } from "@/lib/offline/reconnect-sync";
 import { hydrateOfflineSales, pendingOfflineSales } from "@/lib/pos/offline-queue";
-import { clearDeviceDataAndRestart, requestSystemReset } from "@/lib/setup/client";
+import { clearOperationalDataAndRestart, requestSystemReset } from "@/lib/setup/client";
 import { RESET_CONFIRMATION, isResetConfirmed } from "@/lib/setup/validation";
 import { useAppSync } from "@/providers/AppSyncProvider";
 
@@ -18,7 +18,6 @@ export function SystemResetPanel() {
   const isAdmin = profile.role === "admin";
   const [open, setOpen] = useState(false);
   const [confirmation, setConfirmation] = useState("");
-  const [keepProfiles, setKeepProfiles] = useState(true);
   const [localOnly, setLocalOnly] = useState(false);
   const [unsynced, setUnsynced] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -33,7 +32,6 @@ export function SystemResetPanel() {
 
   function start() {
     setConfirmation("");
-    setKeepProfiles(true);
     setLocalOnly(!storeSettings.setup_tracked);
     setError(null);
     setUnsynced(pendingOfflineSales().length);
@@ -55,7 +53,7 @@ export function SystemResetPanel() {
     setError(null);
     try {
       if (!localOnly) {
-        const result = await requestSystemReset(confirmation.trim(), keepProfiles);
+        const result = await requestSystemReset(confirmation.trim(), true);
         if (!result.ok) {
           if (result.code === "migration_missing") {
             setLocalOnly(true);
@@ -67,7 +65,7 @@ export function SystemResetPanel() {
           return;
         }
       }
-      await clearDeviceDataAndRestart(!localOnly && !keepProfiles);
+      await clearOperationalDataAndRestart();
     } catch (cause) {
       console.warn("system reset failed", cause);
       setError("انقطع الاتصال أثناء التصفير. أعد تحميل الصفحة للتحقق قبل المحاولة مجددًا.");
@@ -81,7 +79,7 @@ export function SystemResetPanel() {
   return (
     <SettingsSection
       title="تصفير المنظومة"
-      description="يمسح البيانات ويعيد تشغيل المنظومة. نزّل نسخة احتياطية قبل المتابعة."
+      description="يمسح بيانات التشغيل ويعيد تشغيل المنظومة. تبقى هوية المتجر وحسابات المستخدمين."
       action={
         <button type="button" disabled={blocked} onClick={start} className="btn-secondary">
           <Icon icon={RotateCcw} />
@@ -94,15 +92,15 @@ export function SystemResetPanel() {
           ? "هذا الإجراء متاح لحساب المدير فقط."
           : storeSettings.setup_tracked
             ? "لا يمكن التراجع عن هذا الإجراء."
-            : "تصفير قاعدة البيانات يتطلب الترحيل 018. المتاح حاليًا مسح بيانات هذا الجهاز فقط."}
+            : "تصفير قاعدة البيانات يتطلب دالة التصفير. المتاح حاليًا مسح بيانات التشغيل على هذا الجهاز فقط."}
       </p>
 
       <Dialog title="تصفير المنظومة بالكامل" open={open} onClose={close}>
         <form className="space-y-5" onSubmit={handleSubmit} noValidate>
           <p className="leading-7">
             {localOnly
-              ? "ستُمسح بيانات هذا الجهاز فقط: التخزين المحلي والسلال المعلّقة والتفضيلات. تبقى بيانات قاعدة البيانات كما هي، ثم تفتح شاشة تسجيل الدخول."
-              : "ستُحذف نهائيًا كل المنتجات والمبيعات والعملاء والديون والمصروفات والورديات والمشتريات، وتُمسح بيانات هذا الجهاز. لا يمكن التراجع عن ذلك."}
+              ? "ستُمسح بيانات التشغيل على هذا الجهاز: المنتجات والمخزون والمبيعات والمرتجعات والديون والورديات وسجلات العمليات. تبقى هوية المتجر وحسابات المستخدمين، ثم تفتح شاشة تسجيل الدخول."
+              : "ستُحذف نهائيًا المنتجات والمخزون والمبيعات والمرتجعات والعملاء والديون والورديات والمصروفات والمشتريات، وتُمسح ذاكرة التشغيل على هذا الجهاز. تبقى اسم المتجر والشعار والعنوان والعملة وهوية الإيصال والطابعة وحسابات المستخدمين."}
           </p>
 
           {unsynced > 0 ? (
@@ -111,27 +109,6 @@ export function SystemResetPanel() {
               <span className="tabular-nums">{unsynced}</span>
             </p>
           ) : null}
-
-          {localOnly ? null : (
-            <fieldset className="space-y-2">
-              <legend className="mb-2 font-medium">حسابات المستخدمين</legend>
-              {[
-                { keep: true, label: "الإبقاء على الحسابات الحالية والعودة إلى تسجيل الدخول" },
-                { keep: false, label: "حذف الحسابات وبدء الإعداد الأول" },
-              ].map((option) => (
-                <label key={option.label} className="flex min-h-11 cursor-pointer items-center gap-3">
-                  <input
-                    type="radio"
-                    name="reset-profiles"
-                    checked={keepProfiles === option.keep}
-                    disabled={pending}
-                    onChange={() => setKeepProfiles(option.keep)}
-                  />
-                  {option.label}
-                </label>
-              ))}
-            </fieldset>
-          )}
 
           <SetupField
             label={`اكتب «${RESET_CONFIRMATION}» للتأكيد`}
@@ -153,7 +130,7 @@ export function SystemResetPanel() {
               disabled={pending || !isResetConfirmed(confirmation)}
               className="btn-primary"
             >
-              {pending ? "جارٍ التصفير..." : localOnly ? "مسح بيانات الجهاز" : "تأكيد التصفير النهائي"}
+              {localOnly ? "مسح بيانات الجهاز" : "تأكيد التصفير النهائي"}
             </button>
           </div>
         </form>

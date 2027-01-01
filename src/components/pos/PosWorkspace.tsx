@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
-import { RefreshCw, ShoppingBag } from "lucide-react";
+import { ShoppingBag } from "lucide-react";
 
 import { Icon } from "@/components/ui/Icon";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -163,7 +163,6 @@ export function PosWorkspace({
   const [receipt, setReceipt] = useState<CompletedReceipt | null>(null);
   const [lastReceiptReady, setLastReceiptReady] = useState(false);
   const [reprintLast, setReprintLast] = useState(false);
-  const [printFallback, setPrintFallback] = useState<CompletedReceipt | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const [hardwareMessage, setHardwareMessage] = useState<string | null>(null);
@@ -424,8 +423,8 @@ export function PosWorkspace({
   useDomainSync(["products", "categories", "customers", "settings"], refreshCatalog);
 
   function openDrawer() {
-    void openCashDrawer().then((result) => {
-      setHardwareMessage(result.message);
+    void openCashDrawer().catch((cause: unknown) => {
+      console.warn("cash drawer open failed", cause);
     });
     void logCashDrawerOpen(shift?.id ?? null);
   }
@@ -555,18 +554,13 @@ export function PosWorkspace({
       pending_sync: true,
     };
 
-    async function finishCompletedSale(completed: CompletedReceipt) {
+    function finishCompletedSale(completed: CompletedReceipt) {
       saveLastReceipt({ receipt: completed, store: liveStore });
       setLastReceiptReady(true);
-      setPrintFallback(null);
       if (storeSettings.auto_print_receipt) {
-        const printed = await printSaleDirect(completed, liveStore);
-        if (!printed.ok) {
-          setHardwareMessage(printed.message);
-          setPrintFallback(completed);
-        } else {
-          setHardwareMessage(printed.message);
-        }
+        void printSaleDirect(completed, liveStore).catch((cause: unknown) => {
+          console.warn("direct sale print failed", cause);
+        });
       }
     }
 
@@ -602,7 +596,7 @@ export function PosWorkspace({
         openDrawer();
       }
       resetSaleFields();
-      await finishCompletedSale(localReceipt);
+      finishCompletedSale(localReceipt);
     }
 
     try {
@@ -666,8 +660,8 @@ export function PosWorkspace({
           openDrawer();
         }
         resetSaleFields();
-        await finishCompletedSale(completed);
-        await refreshCatalog();
+        finishCompletedSale(completed);
+        void refreshCatalog();
         return;
       }
 
@@ -678,7 +672,7 @@ export function PosWorkspace({
         }
 
         setCheckoutError(error ?? "تعذر إتمام البيع. حاول مرة أخرى.");
-        await refreshCatalog();
+        void refreshCatalog();
         return;
       }
 
@@ -706,8 +700,8 @@ export function PosWorkspace({
       }
 
       resetSaleFields();
-      await finishCompletedSale(completed);
-      await refreshCatalog();
+      finishCompletedSale(completed);
+      void refreshCatalog();
     } catch (checkoutFailure: unknown) {
       const message =
         checkoutFailure instanceof Error
@@ -849,26 +843,10 @@ export function PosWorkspace({
                 </p>
               ) : null}
               {offlineCount > 0 ? (
-                <div className="flex flex-wrap items-center gap-3">
-                  <p role="status" className="text-sm text-zinc-900 tabular-nums font-medium">
-                    {sync.syncing
-                      ? "جارٍ مزامنة الفواتير المحفوظة محليًا."
-                      : `فواتير بانتظار المزامنة: ${offlineCount}${offlineError ? ` · ${offlineError}` : ""}`}
-                  </p>
-                  {sync.online ? (
-                    <button
-                      type="button"
-                      disabled={sync.syncing}
-                      onClick={() => {
-                        void sync.syncNow();
-                      }}
-                      className="btn-secondary"
-                    >
-                      <Icon icon={RefreshCw} />
-                      مزامنة الآن
-                    </button>
-                  ) : null}
-                </div>
+                <p role="status" className="text-sm text-zinc-900 tabular-nums font-medium">
+                  فواتير بانتظار المزامنة: {offlineCount}
+                  {offlineError ? ` · ${offlineError}` : ""}
+                </p>
               ) : null}
             </div>
           }
@@ -884,25 +862,6 @@ export function PosWorkspace({
             {shiftSyncError}
           </p>
         ) : null}
-        {printFallback ? (
-          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-300 bg-white px-4 py-3">
-            <p className="min-w-40 flex-1 text-sm font-medium text-zinc-900">
-              تعذر الإرسال المباشر إلى الطابعة. يمكن فتح المعاينة يدويًا.
-            </p>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => {
-                setReceipt(printFallback);
-                setReprintLast(true);
-                setPrintFallback(null);
-              }}
-            >
-              معاينة / طباعة يدوية
-            </button>
-          </div>
-        ) : null}
-
         <div className="grid min-h-0 min-w-0 flex-1 gap-4 overflow-x-clip lg:grid-cols-[minmax(0,1fr)_minmax(20rem,26rem)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_minmax(22rem,32rem)]">
           <div className="flex min-h-0 min-w-0 flex-col gap-4 overflow-x-clip">
           <ProductCatalog

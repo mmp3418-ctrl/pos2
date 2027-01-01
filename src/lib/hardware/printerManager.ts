@@ -92,7 +92,7 @@ export async function printDirectReceipt(lines: string[]): Promise<HardwareActio
   appendHardwareLog("تعذر الإرسال المباشر إلى الطابعة.");
   return {
     ok: false,
-    message: "تعذر الإرسال المباشر إلى الطابعة. يمكن فتح المعاينة يدويًا.",
+    message: "",
   };
 }
 

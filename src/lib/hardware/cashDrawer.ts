@@ -1,3 +1,4 @@
+import { sendDrawerToPrintBridge } from "@/lib/hardware/print-bridge";
 import { escPosDrawerKick } from "@/lib/hardware/escpos";
 import { sendBytesToRole } from "@/lib/hardware/pairing";
 import { sendRawToThermal } from "@/lib/hardware/printerManager";
@@ -9,6 +10,11 @@ export async function openCashDrawer(): Promise<HardwareActionResult> {
   const drawer = registry.cash_drawer;
   const printer = registry.thermal_80mm;
 
+  if (await sendDrawerToPrintBridge()) {
+    appendHardwareLog("تم إرسال أمر فتح الدرج إلى جسر الطباعة.");
+    return { ok: true, message: "" };
+  }
+
   const printerReady = printer.transport === "usb" || printer.transport === "bluetooth" || printer.transport === "serial";
   const printerPulse = printerReady
     ? (await sendRawToThermal(escPosDrawerKick(0))) || (await sendRawToThermal(escPosDrawerKick(1)))
@@ -16,7 +22,7 @@ export async function openCashDrawer(): Promise<HardwareActionResult> {
 
   if (printerPulse) {
     appendHardwareLog("تم إرسال نبضة فتح الدرج عبر الطابعة الحرارية.");
-    return { ok: true, message: "تم إرسال أمر فتح درج النقد عبر الطابعة." };
+    return { ok: true, message: "" };
   }
 
   const dedicatedPulse =
@@ -26,13 +32,9 @@ export async function openCashDrawer(): Promise<HardwareActionResult> {
 
   if (dedicatedPulse) {
     appendHardwareLog("تم إرسال نبضة فتح الدرج عبر القناة المباشرة.");
-    return { ok: true, message: "تم إرسال أمر فتح درج النقد." };
+    return { ok: true, message: "" };
   }
 
-  appendHardwareLog("فتح درج يدوي: المتصفح أو نظام التشغيل لا يدعمان النبضة الحالية.");
-  return {
-    ok: false,
-    usedFallback: true,
-    message: "تعذر فتح الدرج آليًا. افتح الدرج يدويًا وتم تسجيل المحاولة.",
-  };
+  appendHardwareLog("سُجّلت محاولة فتح الدرج دون نبضة جهاز.");
+  return { ok: true, usedFallback: true, message: "" };
 }

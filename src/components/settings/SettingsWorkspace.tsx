@@ -260,7 +260,7 @@ export function SettingsWorkspace({
     <div className="flex flex-wrap items-center gap-4">
       <button type="submit" disabled={pending} className="btn-primary active:scale-[0.98]">
         <Icon icon={Check} />
-        {pending ? "جارٍ الحفظ..." : "حفظ التغييرات"}
+        حفظ التغييرات
       </button>
       <SettingsFeedback error={error} success={success} />
     </div>

@@ -91,6 +91,37 @@ export function clearInstanceStorage(storage: Storage): void {
   }
 }
 
+const PRESERVED_INSTANCE_KEYS = [
+  "manzuma.store-settings.v1",
+  "manzuma.store-overrides.v1",
+  "manzuma.setup-completed.v1",
+  "manzuma.hardware.v1",
+  "manzuma.print-bridge.v1",
+  "manzuma.enabled-routes.v1",
+  "manzuma.enabled-routes.override.v1",
+  "manzuma.theme.v1",
+  "manzuma.theme.override.v1",
+  "manzuma.color-mode.v1",
+  "manzuma.store-color-mode.v1",
+  "manzuma.session-lock-minutes.v1",
+  "manzuma.durable.settings.v1",
+].map((name) => instanceScoped(name));
+
+/** Clears operational device caches while keeping store identity and printer settings. */
+export function clearOperationalInstanceStorage(storage: Storage): void {
+  const keep = new Set(PRESERVED_INSTANCE_KEYS);
+  const keys: string[] = [];
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index);
+    if (key && isInstanceScoped(key) && !keep.has(key)) {
+      keys.push(key);
+    }
+  }
+  for (const key of keys) {
+    storage.removeItem(key);
+  }
+}
+
 /** public/sw.js is static, so it learns the key from its own URL. */
 export const SERVICE_WORKER_URL = `/sw.js?instance=${encodeURIComponent(instanceKey)}`;
 

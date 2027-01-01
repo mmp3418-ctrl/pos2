@@ -185,7 +185,7 @@ export function ShiftGate({
             className="btn-primary w-full"
           >
             <Icon icon={LockOpen} />
-            {isPending ? "جارٍ فتح الوردية..." : "فتح الوردية"}
+            فتح الوردية
           </button>
         </form>
       </section>

@@ -268,6 +268,58 @@ export async function clearCachedShells(): Promise<void> {
   }
 }
 
+const OPERATIONAL_KEEP_STORES = new Set<string>([
+  OFFLINE_STORES.storeSettings,
+  OFFLINE_STORES.posUsers,
+  OFFLINE_STORES.profiles,
+]);
+const OPERATIONAL_KEEP_KV = new Set([
+  "settings.dual-write",
+  "store_settings.current",
+  "profiles.current",
+  "setup.completed",
+  "durable.background",
+  "mirror.settings",
+]);
+
+/** Clears sales, stock, debts, shifts and queues. Keeps store settings and users. */
+export async function clearOperationalOfflineData(): Promise<boolean> {
+  if (!canUseIdb()) {
+    return true;
+  }
+
+  try {
+    const db = await openOfflineDb();
+    const names = Array.from(db.objectStoreNames);
+    const keepPhysical = new Set([...OPERATIONAL_KEEP_STORES].map((name) => physicalStore(name)));
+    const kvPhysical = physicalStore(OFFLINE_STORES.kv);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(names, "readwrite");
+      const kv = tx.objectStore(kvPhysical);
+      const keysRequest = kv.getAllKeys();
+      keysRequest.onsuccess = () => {
+        for (const key of keysRequest.result) {
+          if (typeof key === "string" && !OPERATIONAL_KEEP_KV.has(key)) {
+            kv.delete(key);
+          }
+        }
+      };
+      for (const name of names) {
+        if (name !== kvPhysical && !keepPhysical.has(name)) {
+          tx.objectStore(name).clear();
+        }
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    return true;
+  } catch (error) {
+    console.error("clearing operational offline storage failed", error);
+    return false;
+  }
+}
+
 /** Clears every store and blocks later writes until the page reloads. */
 export async function clearOfflineDb(): Promise<boolean> {
   writesFrozen = true;

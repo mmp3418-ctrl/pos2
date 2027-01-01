@@ -131,7 +131,7 @@ export function SplitBillSheet({
         ) : null}
         <button type="submit" disabled={pending} className="btn-primary min-h-12">
           <Icon icon={Check} />
-          {pending ? "جارٍ الإتمام..." : "تأكيد التقسيم"}
+          تأكيد التقسيم
         </button>
       </form>
     </Dialog>

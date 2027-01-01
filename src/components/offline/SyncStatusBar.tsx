@@ -96,18 +96,18 @@ function QueueRow({ item, dependents }: { item: SyncItem; dependents: number }) 
 }
 
 export function SyncStatusBar({ compact = false }: { compact?: boolean }) {
-  const { online, pending, failed, items, legacySales, settingsPending, syncing, message, syncNow, retryAll } = useOfflineSync();
+  const { online, pending, failed, items, legacySales, settingsPending, message, syncNow, retryAll } = useOfflineSync();
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
 
   const parts = [
-    !online ? "غير متصل" : syncing ? "جارٍ المزامنة..." : pending + failed === 0 ? "متصل" : null,
+    !online ? "غير متصل" : pending + failed === 0 ? "متصل" : null,
     pending > 0 ? `${pending} بالانتظار` : null,
     failed > 0 ? `${failed} فشلت` : null,
   ].filter(Boolean);
   const label = parts.join(" · ");
   const total = pending + failed;
-  const icon = !online ? WifiOff : failed > 0 ? CloudAlert : total > 0 || syncing ? CloudUpload : CloudCheck;
+  const icon = !online ? WifiOff : failed > 0 ? CloudAlert : total > 0 ? CloudUpload : CloudCheck;
 
   return (
     <div className={cn("flex min-w-0 items-center gap-1 text-sm", !compact && "flex-wrap")}>
@@ -127,8 +127,8 @@ export function SyncStatusBar({ compact = false }: { compact?: boolean }) {
         {compact && total > 0 ? <span aria-hidden="true" className="md:hidden">{total}</span> : null}
       </button>
       {compact ? null : (
-        <button type="button" disabled={syncing} onClick={() => void syncNow()} className="btn-ghost">
-          <Icon icon={RefreshCw} className={syncing ? "animate-spin motion-reduce:animate-none" : undefined} />
+        <button type="button" onClick={() => void syncNow()} className="btn-ghost">
+          <Icon icon={RefreshCw} />
           مزامنة الآن
         </button>
       )}
@@ -143,11 +143,11 @@ export function SyncStatusBar({ compact = false }: { compact?: boolean }) {
                     {online ? "متصل" : "غير متصل"} · بالانتظار: {pending} · فشلت: {failed}
                   </p>
                   <div className="flex flex-wrap gap-2">
-                    <button type="button" className="btn-primary" disabled={syncing} onClick={() => void syncNow()}>
-                      <Icon icon={RefreshCw} className={syncing ? "animate-spin motion-reduce:animate-none" : undefined} />
-                      {syncing ? "جارٍ المزامنة..." : "مزامنة الآن"}
+                    <button type="button" className="btn-primary" onClick={() => void syncNow()}>
+                      <Icon icon={RefreshCw} />
+                      مزامنة الآن
                     </button>
-                    <button type="button" className="btn-secondary" disabled={syncing || !online || failed + pending === 0} onClick={() => void retryAll()}>
+                    <button type="button" className="btn-secondary" disabled={!online || failed + pending === 0} onClick={() => void retryAll()}>
                       إعادة محاولة الكل
                     </button>
                   </div>

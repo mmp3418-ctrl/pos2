@@ -28,6 +28,7 @@ export {
 } from "./printerManager";
 export {
   appendHardwareLog,
+  clearHardwareLog,
   createDefaultRegistry,
   forgetHardwareRole,
   loadHardwareLog,

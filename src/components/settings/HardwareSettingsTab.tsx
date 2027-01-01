@@ -104,8 +104,8 @@ export function HardwareSettingsTab() {
       const result = await printLargeDocument();
       setMessage(result.message);
     } else if (role === "cash_drawer") {
-      const result = await openCashDrawer();
-      setMessage(result.message);
+      await openCashDrawer();
+      setMessage(null);
     } else {
       simulateBarcodeScan("1234567890123");
       setMessage("تمت محاكاة مسح الباركود. جرّبه في نقطة البيع.");

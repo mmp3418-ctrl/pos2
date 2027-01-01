@@ -107,31 +107,20 @@ export function LatestRefundPrint({
 }) {
   const { storeSettings } = useAppSync();
   const withCodes = storeSettings.show_sku_on_receipt;
-  const [request, setRequest] = useState<PrintRequest | null>(null);
-  const [fallback, setFallback] = useState<PrintRequest | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-
   useEffect(() => {
     let cancelled = false;
     async function printLatest() {
       try {
         const refunds = await loadSaleRefunds(createClient(), details, store, withCodes);
         const refund = refunds?.[0] ?? refundFromSale(details);
-        const printed = await printRefundDirect(refund, store);
-        if (cancelled) {
-          return;
-        }
-        if (printed.ok) {
-          onClose();
-          return;
-        }
-        setMessage(printed.message);
-        setFallback(refundRequest(refund));
+        void printRefundDirect(refund, store).catch((cause: unknown) => {
+          console.warn("direct refund print failed", cause);
+        });
       } catch (cause: unknown) {
         console.warn("refund notice unavailable", cause);
-        if (!cancelled) {
-          onClose();
-        }
+      }
+      if (!cancelled) {
+        onClose();
       }
     }
     void printLatest();
@@ -140,23 +129,5 @@ export function LatestRefundPrint({
     };
   }, [details, onClose, store, withCodes]);
 
-  if (request) {
-    return <DocumentPrintPreview request={request} onClose={onClose} />;
-  }
-
-  if (!fallback) {
-    return null;
-  }
-
-  return (
-    <div className="no-print fixed inset-x-4 bottom-4 z-30 mx-auto flex max-w-lg flex-wrap items-center gap-3 rounded-xl border border-zinc-400 bg-white px-4 py-3 text-zinc-900 shadow-sm">
-      <p className="min-w-40 flex-1 text-sm font-medium">{message ?? "تعذر الإرسال المباشر إلى الطابعة."}</p>
-      <button type="button" className="btn-secondary" onClick={() => setRequest(fallback)}>
-        معاينة / طباعة يدوية
-      </button>
-      <button type="button" className="btn-ghost" onClick={onClose}>
-        إغلاق
-      </button>
-    </div>
-  );
+  return null;
 }

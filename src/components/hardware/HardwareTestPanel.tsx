@@ -53,7 +53,7 @@ export function HardwareTestPanel({
       label: "فتح الدرج",
       icon: Archive,
       run: () => {
-        void openCashDrawer().then((result) => setMessage(result.message));
+        void openCashDrawer().then(() => setMessage(null));
       },
     },
     {

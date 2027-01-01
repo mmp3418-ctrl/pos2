@@ -114,6 +114,18 @@ export function appendHardwareLog(message: string): void {
   notifyHardwareChange();
 }
 
+export function clearHardwareLog(): void {
+  if (!canUseStorage()) {
+    return;
+  }
+  try {
+    window.localStorage.removeItem(HARDWARE_LOG_KEY);
+  } catch (error) {
+    console.warn("clearing hardware log failed", error);
+  }
+  notifyHardwareChange();
+}
+
 export function loadHardwareLog(): Array<{ at: string; message: string }> {
   if (!canUseStorage()) {
     return [];

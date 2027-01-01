@@ -3,14 +3,17 @@ import { readPosSession } from "@/lib/auth/pos-session";
 import { clearSessionCache, wipeSessionCache } from "@/lib/cache/session-cache";
 import { isMissingFunction } from "@/lib/data/pos-users";
 import { saveStoreAndAdminDualWrite } from "@/lib/dual-write-settings";
-import { clearInstanceStorage, isInstanceScoped } from "@/lib/instance";
-import { clearCachedShells, clearOfflineDb } from "@/lib/offline-db";
+import { clearHardwareLog } from "@/lib/hardware/storage";
+import { clearOperationalInstanceStorage, isInstanceScoped } from "@/lib/instance";
+import { clearCachedShells, clearOperationalOfflineData } from "@/lib/offline-db";
+import { clearReplicas } from "@/lib/offline/durable/replicas";
+import { hydrateLocalSettings, writeLocalSettings } from "@/lib/settings/local-store";
 import { ensureOnline } from "@/lib/offline/connectivity";
 import type { SetupAccess } from "@/lib/setup/access";
 import type { ResetResponse, SetupResult } from "@/lib/setup/contract";
 import { checkStoreConfigured } from "@/lib/setup/guard";
 import { readRemoteConfigured } from "@/lib/setup/remote";
-import { SETUP_PATH, markLocalSetupFlag } from "@/lib/setup/state";
+import { markLocalSetupFlag } from "@/lib/setup/state";
 import {
   RESET_CONFIRMATION,
   isResetConfirmed,
@@ -72,9 +75,21 @@ export async function submitSetup(
   }
 }
 
+async function callResetRpc(
+  name: "reset_pos2_full_except_brand" | "reset_pos_operational_data" | "reset_system",
+  args?: Record<string, unknown>,
+): Promise<{ missing: boolean; error: { code?: string; message?: string } | null }> {
+  const client = createClient();
+  const request = args
+    ? client.rpc(name, args as never)
+    : client.rpc(name);
+  const { error } = await request.abortSignal(AbortSignal.timeout(60_000));
+  return { missing: isMissingFunction(error), error };
+}
+
 export async function requestSystemReset(
   confirmation: string,
-  keepProfiles: boolean,
+  keepProfiles = true,
 ): Promise<ResetResponse> {
   if (!isResetConfirmed(confirmation)) {
     return { ok: false, error: `اكتب «${RESET_CONFIRMATION}» للتأكيد.` };
@@ -86,47 +101,85 @@ export async function requestSystemReset(
   if (!(await ensureOnline())) {
     return { ok: false, error: "تصفير المنظومة يحتاج اتصالًا بالإنترنت." };
   }
-  const client = createClient();
-  const { error } = await client
-    .rpc("reset_system", { p_confirmation: RESET_CONFIRMATION, p_keep_profiles: keepProfiles })
-    .abortSignal(AbortSignal.timeout(60_000));
-  if (!error) {
+
+  const branded = await callResetRpc("reset_pos2_full_except_brand");
+  if (!branded.error) {
     return { ok: true };
   }
-  if (isMissingFunction(error)) {
-    const compact = await client.rpc("reset_pos_operational_data").abortSignal(AbortSignal.timeout(60_000));
-    if (!compact.error) {
+  if (branded.missing || /argument|parameter|p_confirmation/i.test(branded.error.message ?? "")) {
+    const confirmed = await callResetRpc("reset_pos2_full_except_brand", { p_confirmation: RESET_CONFIRMATION });
+    if (!confirmed.error) {
       return { ok: true };
     }
-    if (isMissingFunction(compact.error)) {
-      return {
-        ok: false,
-        error: "دالة التصفير غير مثبتة في قاعدة البيانات. نفّذ الترحيل 018.",
-        code: "migration_missing",
-      };
+    if (!confirmed.missing) {
+      if (!confirmed.error.code) {
+        throw new Error("reset request interrupted");
+      }
+      console.warn("reset_pos2_full_except_brand failed", confirmed.error.code);
+      return { ok: false, error: "تعذر تصفير قاعدة البيانات ولم يُحذف أي شيء." };
     }
+  } else {
+    if (!branded.error.code) {
+      throw new Error("reset request interrupted");
+    }
+    console.warn("reset_pos2_full_except_brand failed", branded.error.code);
+    return { ok: false, error: "تعذر تصفير قاعدة البيانات ولم يُحذف أي شيء." };
+  }
+
+  const compact = await callResetRpc("reset_pos_operational_data");
+  if (!compact.error) {
+    return { ok: true };
+  }
+  if (!compact.missing) {
     if (!compact.error.code) {
       throw new Error("reset request interrupted");
     }
     console.warn("reset_pos_operational_data failed", compact.error.code);
     return { ok: false, error: "تعذر تصفير قاعدة البيانات ولم يُحذف أي شيء." };
   }
-  if (!error.code) {
+
+  const legacy = await callResetRpc("reset_system", {
+    p_confirmation: RESET_CONFIRMATION,
+    p_keep_profiles: keepProfiles !== false,
+  });
+  if (!legacy.error) {
+    return { ok: true };
+  }
+  if (legacy.missing) {
+    return {
+      ok: false,
+      error: "دالة التصفير غير مثبتة في قاعدة البيانات. نفّذ الترحيل 018.",
+      code: "migration_missing",
+    };
+  }
+  if (!legacy.error.code) {
     throw new Error("reset request interrupted");
   }
-  console.warn("reset_system failed", error.code);
+  console.warn("reset_system failed", legacy.error.code);
   return { ok: false, error: "تعذر تصفير قاعدة البيانات ولم يُحذف أي شيء." };
 }
 
-export async function clearDeviceDataAndRestart(needsSetup: boolean): Promise<void> {
+/** Clears operational caches and restarts. Store identity and pos_users stay. */
+export async function clearOperationalDataAndRestart(): Promise<void> {
+  const preserved = await hydrateLocalSettings();
   await signOut();
   wipeSessionCache();
-  await clearOfflineDb();
-  clearInstanceStorage(window.localStorage);
+  await clearOperationalOfflineData();
+  if (preserved) {
+    await writeLocalSettings(preserved);
+  }
+  await clearReplicas();
+  clearHardwareLog();
+  clearOperationalInstanceStorage(window.localStorage);
   if ("caches" in window) {
     const keys = await caches.keys();
-    await Promise.all(keys.filter(isInstanceScoped).map((key) => caches.delete(key)));
+    await Promise.all(
+      keys
+        .filter(isInstanceScoped)
+        .filter((key) => !key.includes("durable.settings"))
+        .map((key) => caches.delete(key)),
+    );
   }
-  markLocalSetupFlag(!needsSetup);
-  window.location.replace(needsSetup ? SETUP_PATH : "/login");
+  markLocalSetupFlag(true);
+  window.location.replace("/login");
 }

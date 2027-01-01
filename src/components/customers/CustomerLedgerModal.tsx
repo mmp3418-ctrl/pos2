@@ -376,7 +376,7 @@ function CustomerLedgerDialog({
               disabled={pending}
               className="inline-flex min-h-11 w-full items-center justify-center rounded-md bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-60"
             >
-              {pending ? "جارٍ تسجيل الدفعة..." : "تسجيل التحصيل"}
+              تسجيل التحصيل
             </button>
           </form>
         ) : (

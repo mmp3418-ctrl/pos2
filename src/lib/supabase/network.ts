@@ -9,7 +9,7 @@ const LONG_WRITE_TIMEOUT_MS = 65_000;
 const SERVER_TIMEOUT_MS = 5000;
 
 const READ_FUNCTIONS = /\/rpc\/(list_pos_users|has_pos_users|get_setup_status|get_public_store_branding)(\?|$)/;
-const LONG_FUNCTIONS = /\/rpc\/reset_system(\?|$)/;
+const LONG_FUNCTIONS = /\/rpc\/(reset_system|reset_pos_operational_data|reset_pos2_full_except_brand|reset_pos2_products_stock_returns)(\?|$)/;
 const NO_BODY = [101, 204, 205, 304];
 
 export type FetchPolicy = "app" | "sync" | "server";

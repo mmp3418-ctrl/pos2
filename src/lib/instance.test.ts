@@ -9,6 +9,7 @@ import { COLOR_MODE_STORAGE_KEY, THEME_BOOT_SCRIPT } from "@/lib/settings/theme"
 import {
   SERVICE_WORKER_URL,
   clearInstanceStorage,
+  clearOperationalInstanceStorage,
   deriveInstanceKey,
   instanceKey,
   instanceScoped,
@@ -92,6 +93,34 @@ test("clearing storage keeps other deployments' entries", () => {
   } as unknown as Storage;
   clearInstanceStorage(storage);
   assert.deepEqual([...data.keys()], ["manzuma.theme.v1", "elsewhere:manzuma.theme.v1"]);
+});
+
+test("operational reset keeps store identity and printer settings", () => {
+  const data = new Map([
+    [instanceScoped("manzuma.store-settings.v1"), "brand"],
+    [instanceScoped("manzuma.print-bridge.v1"), "http://127.0.0.1:18181"],
+    [instanceScoped("manzuma.hardware.v1"), "printer"],
+    [instanceScoped("manzuma.pos.last-receipt.v1"), "sale"],
+    [instanceScoped("manzuma.hardware.log.v1"), "log"],
+    ["elsewhere:manzuma.theme.v1", "other"],
+  ]);
+  const storage = {
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
+    removeItem: (key: string) => void data.delete(key),
+  } as unknown as Storage;
+  clearOperationalInstanceStorage(storage);
+  assert.deepEqual(
+    [...data.keys()].sort(),
+    [
+      "elsewhere:manzuma.theme.v1",
+      instanceScoped("manzuma.hardware.v1"),
+      instanceScoped("manzuma.print-bridge.v1"),
+      instanceScoped("manzuma.store-settings.v1"),
+    ].sort(),
+  );
 });
 
 function loadWorker(path: string, existing: string[]) {

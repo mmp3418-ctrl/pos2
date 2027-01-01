@@ -260,7 +260,7 @@ export function RefundModal({
               disabled={pending}
               className="inline-flex min-h-11 flex-1 items-center justify-center rounded-md bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-60"
             >
-              {pending ? "جارٍ تنفيذ المرتجع..." : "تأكيد المرتجع"}
+              تأكيد المرتجع
             </button>
           </div>
         </form>

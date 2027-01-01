@@ -62,7 +62,7 @@ export function describeDualWrite(result: DualWriteResult): { error?: string; su
     case "both":
       return { success: DUAL_WRITE_SUCCESS };
     case "local_only":
-      return { error: localOnlyMessage(result.dbError) };
+      return { success: "تم حفظ الإعدادات على هذا الجهاز." };
     case "db_only":
       return { error: `تم الحفظ في قاعدة البيانات؛ تعذر الحفظ في الجهاز: ${result.localError}` };
     default:
@@ -340,7 +340,16 @@ export function saveStoreAndAdminDualWrite({
     return Promise.resolve({ status: "failed", error: invalid, adminPending: Boolean(adminUser) });
   }
 
-  return enqueue(async (): Promise<DualWriteResult> => {
+  const background = !adminUser && logoFile === undefined;
+  let notifyLocal: ((result: DualWriteResult) => void) | null = null;
+  let rejectLocal: ((cause: unknown) => void) | null = null;
+  const localReady = background
+    ? new Promise<DualWriteResult>((resolve, reject) => {
+        notifyLocal = resolve;
+        rejectLocal = reject;
+      })
+    : null;
+  const queued = enqueue(async (): Promise<DualWriteResult> => {
     if (adminUser) {
       const same =
         pendingAdmin?.attempted &&
@@ -381,35 +390,59 @@ export function saveStoreAndAdminDualWrite({
     if (adminUser) {
       await ensureOnline();
     }
-    const [db] = await Promise.allSettled([writeDatabase({ ...pending }, record)]);
-    const adminPending = pendingAdmin !== null;
-    if (patch.setup_completed === true && db.status === "fulfilled") {
-      markLocalSetupFlag(true);
-    }
 
-    const dbError = db.status === "rejected" ? errorText(db.reason) : null;
-    if (dbError !== null) {
-      console.warn("settings database write failed", dbError);
-      void scheduleBackgroundSync();
-    }
-    await settle(record, dbError, db.status === "fulfilled" ? db.value : undefined);
-    if (!adminUser || !adminPending) {
-      emitSyncEvent("settings");
-    }
+    const syncDatabase = async (): Promise<DualWriteResult> => {
+      const [db] = await Promise.allSettled([writeDatabase({ ...pending }, record)]);
+      const adminPending = pendingAdmin !== null;
+      if (patch.setup_completed === true && db.status === "fulfilled") {
+        markLocalSetupFlag(true);
+      }
 
-    if (dbError === null) {
+      const dbError = db.status === "rejected" ? errorText(db.reason) : null;
+      if (dbError !== null) {
+        console.warn("settings database write failed", dbError);
+        void scheduleBackgroundSync();
+      }
+      await settle(record, dbError, db.status === "fulfilled" ? db.value : undefined);
+      if (!adminUser || !adminPending) {
+        emitSyncEvent("settings");
+      }
+
+      if (dbError === null) {
+        return local.status === "fulfilled"
+          ? { status: "both" }
+          : { status: "db_only", localError: errorText(local.reason) };
+      }
       return local.status === "fulfilled"
-        ? { status: "both" }
-        : { status: "db_only", localError: errorText(local.reason) };
+        ? { status: "local_only", dbError, adminPending }
+        : {
+            status: "failed",
+            error: `تعذر الحفظ في الجهاز (${errorText(local.reason)}) وفي قاعدة البيانات: ${dbError}`,
+            adminPending,
+          };
+    };
+
+    if (background && local.status === "fulfilled") {
+      emitSyncEvent("settings");
+      notifyLocal?.({ status: "both" });
+      return syncDatabase();
     }
-    return local.status === "fulfilled"
-      ? { status: "local_only", dbError, adminPending }
-      : {
-          status: "failed",
-          error: `تعذر الحفظ في الجهاز (${errorText(local.reason)}) وفي قاعدة البيانات: ${dbError}`,
-          adminPending,
-        };
+
+    const result = await syncDatabase();
+    notifyLocal?.(result);
+    return result;
   });
+
+  if (!localReady) {
+    return queued;
+  }
+
+  void queued.then((result) => {
+    notifyLocal?.(result);
+  }, (cause: unknown) => {
+    rejectLocal?.(cause);
+  });
+  return localReady;
 }
 
 /** Brings this device's copy in line with `row`, keeping whichever is newer. */

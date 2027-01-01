@@ -37,8 +37,7 @@ export function savePrintBridgeUrl(value: string): string {
   return next;
 }
 
-/** Sends the receipt to a local Windows/ESC-POS print agent. Never opens the browser print dialog. */
-export async function sendToPrintBridge(lines: string[], url = loadPrintBridgeUrl()): Promise<boolean> {
+async function postPrintBridge(body: Record<string, unknown>, url = loadPrintBridgeUrl()): Promise<boolean> {
   if (!url || !isPrintBridgeUrl(url) || typeof fetch !== "function") {
     return false;
   }
@@ -49,12 +48,7 @@ export async function sendToPrintBridge(lines: string[], url = loadPrintBridgeUr
     const response = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        type: "receipt",
-        encoding: "utf-8",
-        lines,
-        text: lines.join("\n"),
-      }),
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
     return response.ok;
@@ -64,4 +58,22 @@ export async function sendToPrintBridge(lines: string[], url = loadPrintBridgeUr
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Sends the receipt to a local Windows/ESC-POS print agent. Never opens the browser print dialog. */
+export async function sendToPrintBridge(lines: string[], url = loadPrintBridgeUrl()): Promise<boolean> {
+  return postPrintBridge(
+    {
+      type: "receipt",
+      encoding: "utf-8",
+      lines,
+      text: lines.join("\n"),
+    },
+    url,
+  );
+}
+
+/** Asks the local print agent to pulse the cash drawer. Failure stays silent. */
+export async function sendDrawerToPrintBridge(url = loadPrintBridgeUrl()): Promise<boolean> {
+  return postPrintBridge({ type: "drawer" }, url);
 }
