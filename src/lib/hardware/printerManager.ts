@@ -8,6 +8,7 @@ import {
   buildTsplLabel,
   containsArabic,
 } from "@/lib/hardware/escpos";
+import { sendToPrintBridge } from "@/lib/hardware/print-bridge";
 import { appendHardwareLog } from "@/lib/hardware/storage";
 import type { HardwareActionResult, HardwareTransport, PrintProfile } from "@/lib/hardware/types";
 
@@ -72,6 +73,26 @@ export async function printThermalReceipt(lines: string[]): Promise<HardwareActi
     message: arabic
       ? "تم استخدام طباعة المتصفح لأن النص العربي يحتاج تخطيطًا آمنًا."
       : "تم استخدام طباعة المتصفح كمسار احتياطي.",
+  };
+}
+
+/** Checkout path: bridge or ESC-POS only. Never opens the browser print dialog. */
+export async function printDirectReceipt(lines: string[]): Promise<HardwareActionResult> {
+  if (await sendToPrintBridge(lines)) {
+    appendHardwareLog("تم إرسال الإيصال إلى جسر الطباعة.");
+    return { ok: true, message: "تم إرسال الإيصال مباشرة إلى الطابعة." };
+  }
+
+  const sent = await sendBytesToRole("thermal_80mm", buildEscPosReceipt(lines));
+  if (sent) {
+    appendHardwareLog("تم إرسال الإيصال إلى الطابعة الحرارية.");
+    return { ok: true, message: "تم إرسال الإيصال إلى الطابعة الحرارية." };
+  }
+
+  appendHardwareLog("تعذر الإرسال المباشر إلى الطابعة.");
+  return {
+    ok: false,
+    message: "تعذر الإرسال المباشر إلى الطابعة. يمكن فتح المعاينة يدويًا.",
   };
 }
 

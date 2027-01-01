@@ -64,7 +64,11 @@ export function normalizeRow(table: MirroredTable, raw: Raw): Row {
         ...row,
         ...("paid_amount" in raw ? {} : { paid_amount: amount(paid) }),
         status: raw.status ?? "paid",
-        invoice_number: String(raw.invoice_number ?? ""),
+        invoice_number: String(
+          raw.invoice_number ||
+            (raw.idempotency_key ? `محلي-${String(raw.idempotency_key).slice(0, 8)}` : raw.id) ||
+            "",
+        ),
         customer_id: raw.customer_id ?? null,
         shift_id: raw.shift_id ?? null,
         cashier_id: owner,
@@ -116,6 +120,49 @@ export function normalizeRow(table: MirroredTable, raw: Raw): Row {
  * Some databases keep refunded quantities on sale_items and have no refund
  * tables. This rebuilds one refund per sale so those quantities stay visible.
  */
+/** Rebuilds local refund rows from the live `returns` table when `sale_refunds` is absent. */
+export function refundsFromReturns(rows: Row[], items: Row[]): { refunds: Row[]; refundItems: Row[] } {
+  const itemById = new Map(items.map((item) => [item.id, item]));
+  const refunds: Row[] = [];
+  const refundItems: Row[] = [];
+  for (const row of rows) {
+    const id = String(row.id);
+    const lines = Array.isArray(row.items) ? row.items : [];
+    refunds.push({
+      id,
+      sale_id: row.sale_id,
+      refund_number: `RF-${String(row.id).slice(0, 8).toUpperCase()}`,
+      subtotal: amount(row.total),
+      discount: decimal(0),
+      total: amount(row.total),
+      cash_refund: amount(row.total),
+      debt_reduction: decimal(0),
+      notes: row.notes ?? null,
+      created_at: row.created_at,
+    });
+    for (const [index, line] of lines.entries()) {
+      if (!line || typeof line !== "object") {
+        continue;
+      }
+      const entry = line as Record<string, unknown>;
+      const saleItemId = String(entry.sale_item_id ?? "");
+      const source = itemById.get(saleItemId);
+      const qty = amount(entry.qty);
+      const unit = amount(entry.unit_price ?? source?.unit_price ?? 0);
+      refundItems.push({
+        id: `${id}-${index}`,
+        refund_id: id,
+        sale_item_id: saleItemId,
+        product_id: entry.product_id ?? source?.product_id ?? null,
+        qty,
+        unit_price: unit,
+        line_total: decimal(lineTotal(fixed(unit), fixed(qty))),
+      });
+    }
+  }
+  return { refunds, refundItems };
+}
+
 export function deriveRefunds(sales: Row[], items: Row[]): { refunds: Row[]; refundItems: Row[] } {
   const bySale = new Map<string, Row[]>();
   for (const item of items) {

@@ -1,7 +1,7 @@
 import { readPosSession } from "@/lib/auth/pos-session";
 import { isBrowserOffline } from "@/lib/offline/connectivity";
 import { remapIds, remapItem } from "@/lib/offline/ids";
-import { deriveRefunds, normalizeRow } from "@/lib/offline/normalize";
+import { deriveRefunds, normalizeRow, refundsFromReturns } from "@/lib/offline/normalize";
 import type { SyncItem } from "@/lib/offline/operations";
 import { isUnsynced, rebase, recordedRoot, rootTable } from "@/lib/offline/queue";
 import { deadline, isMissingTable, isTransient, observe, type RemoteResponse } from "@/lib/offline/remote";
@@ -273,7 +273,11 @@ async function pull(requested: MirroredTable[]): Promise<boolean> {
       fresh[table] = lines.map((row) => normalizeRow(table, row));
     }
     if (columns.sale_refunds === null) {
-      const built = deriveRefunds(fresh.sales ?? [], fresh.sale_items ?? []);
+      const liveReturns = observe((await createSyncClient().from("returns").select("*").order("created_at", { ascending: false }).limit(2000).abortSignal(deadline())) as RemoteResponse<Row[]>);
+      const built =
+        !liveReturns.error && (liveReturns.data?.length ?? 0) > 0
+          ? refundsFromReturns(liveReturns.data ?? [], fresh.sale_items ?? [])
+          : deriveRefunds(fresh.sales ?? [], fresh.sale_items ?? []);
       fresh.sale_refunds = built.refunds;
       fresh.sale_refund_items = built.refundItems;
     }

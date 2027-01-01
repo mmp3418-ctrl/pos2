@@ -31,9 +31,10 @@ import { StockAdjustmentModal } from "@/components/products/StockAdjustmentModal
 import { PinnedEditor, PinToggle, usePinnedItems } from "@/components/pos/PinnedItems";
 import { Icon } from "@/components/ui/Icon";
 import { loadProductsModule, setProductActive } from "@/lib/data/inventory";
-import { formatCurrency, normalizeBarcodeInput } from "@/lib/format";
+import { formatCurrency } from "@/lib/format";
 import { getCurrencyScale, minorToDecimalString } from "@/lib/money";
 import { catalogToCsv } from "@/lib/products/csv";
+import { rankProductMatches } from "@/lib/products/search";
 import { importCatalogFile } from "@/lib/products/import-catalog";
 import { openAddProduct, openBarcodePreview } from "@/lib/products/add-product-ui";
 import type { CatalogCategory, CatalogProduct, CatalogStore } from "@/lib/products/types";
@@ -154,10 +155,7 @@ export function ProductsWorkspace({
   }, [liveCategories]);
 
   const filtered = useMemo(() => {
-    const query = search.trim();
-    const normalizedQuery = normalizeBarcodeInput(query);
-
-    return liveProducts.filter((product) => {
+    const scoped = liveProducts.filter((product) => {
       if (categoryId !== "all" && product.category_id !== categoryId) {
         return false;
       }
@@ -174,17 +172,9 @@ export function ProductsWorkspace({
         return false;
       }
 
-      if (!query) {
-        return true;
-      }
-
-      const nameMatch = product.name.toLowerCase().includes(query.toLowerCase());
-      const barcodeMatch = product.barcode
-        ? normalizeBarcodeInput(product.barcode).includes(normalizedQuery)
-        : false;
-      const skuMatch = product.sku ? normalizeBarcodeInput(product.sku).includes(normalizedQuery) : false;
-      return nameMatch || barcodeMatch || skuMatch;
+      return true;
     });
+    return rankProductMatches(scoped, search);
   }, [categoryId, liveProducts, lowStockMilli, lowStockOnly, search, statusFilter]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
@@ -480,12 +470,13 @@ export function ProductsWorkspace({
                 </thead>
                 <tbody>
                   {pageItems.map((product) => {
+                    const emptyStock = product.stock_qty_milli <= 0;
                     const lowStock = product.stock_qty_milli <= lowStockMilli;
 
                     return (
                       <tr key={product.id} className="border-t border-zinc-200/80">
-                        <td className="min-w-40 py-2.5 font-medium">{product.name}</td>
-                        <td dir="ltr" className="py-2.5 text-zinc-500 tabular-nums font-medium">
+                        <td className="min-w-40 py-2.5 text-start font-medium">{product.name}</td>
+                        <td dir="ltr" className="py-2.5 text-start text-zinc-700 tabular-nums font-medium">
                           {product.barcode ?? "—"}
                         </td>
                         <td className="py-2.5 text-zinc-500">
@@ -506,13 +497,15 @@ export function ProductsWorkspace({
                         </td>
                         <td className="py-2.5 text-end">
                           <span
-                            className="inline-flex items-center gap-1.5 tabular-nums font-medium"
-                            title={lowStock ? "مخزون منخفض" : undefined}
+                            className="inline-flex items-center justify-end gap-1.5 tabular-nums font-medium text-zinc-900"
+                            title={emptyStock ? "نفد المخزون" : lowStock ? "مخزون منخفض" : undefined}
                           >
-                            {lowStock ? (
+                            {emptyStock ? (
+                              <span className="rounded-md border border-zinc-400 px-1.5 py-0.5 text-xs">نفد</span>
+                            ) : lowStock ? (
                               <>
-                                <Icon icon={TriangleAlert} size="sm" className="text-zinc-500" />
-                                <span className="sr-only">مخزون منخفض</span>
+                                <Icon icon={TriangleAlert} size="sm" className="text-zinc-900" />
+                                <span className="rounded-md border border-zinc-400 px-1.5 py-0.5 text-xs">منخفض</span>
                               </>
                             ) : null}
                             {formatQty(product.stock_qty_milli)}

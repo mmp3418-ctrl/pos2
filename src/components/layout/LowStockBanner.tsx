@@ -45,13 +45,13 @@ function ActiveLowStockBanner({ threshold, pathname }: { threshold: number; path
   return (
     <div
       role="status"
-      className="no-print mb-5 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-border bg-surface px-4 py-2"
+      className="no-print mb-5 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-zinc-400 bg-white px-4 py-2 text-zinc-900"
     >
-      <Icon icon={PackageMinus} className="text-primary" />
-      <p className="min-w-40 flex-1">
+      <Icon icon={PackageMinus} className="text-zinc-900" />
+      <p className="min-w-40 flex-1 font-medium">
         أصناف وصلت إلى حد المخزون المنخفض: <span className="font-semibold tabular-nums">{count}</span>
       </p>
-      <Link href="/products?stock=low" className="btn-ghost btn-row text-primary">
+      <Link href="/products?stock=low" className="btn-ghost btn-row text-zinc-900">
         عرض الأصناف
       </Link>
       <button

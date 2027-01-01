@@ -2,6 +2,7 @@ import type { AppDb } from "@/lib/data/db";
 import { afterSuccessfulMutation } from "@/lib/data/mutate";
 import { loadCustomersModule as readCustomersModule } from "@/lib/customers/catalog";
 import { getCustomerErrorMessage } from "@/lib/customers/errors";
+import { payPosDebtsFifo } from "@/lib/customers/pay-debt";
 import { fetchCustomerLedger as readCustomerLedger } from "@/lib/customers/ledger";
 import type { CollectionPaymentMethod, CustomersStore } from "@/lib/customers/types";
 import { submitOperation } from "@/lib/offline/engine";
@@ -103,9 +104,19 @@ export async function recordCustomerPayment(
     return { error: local.error };
   }
 
+  const paid = await payPosDebtsFifo(db, input.customerId, Number(input.amount));
+  if (paid.error) {
+    return { error: paid.error };
+  }
+  if (!paid.missing && paid.leftover <= 0) {
+    await afterSuccessfulMutation("record_customer_payment");
+    return { error: null };
+  }
+
+  const remainder = paid.applied > 0 ? String(paid.leftover) : input.amount;
   const { error } = await db.rpc("record_customer_payment", {
     p_customer_id: input.customerId,
-    p_amount: input.amount,
+    p_amount: remainder,
     p_payment_method: input.paymentMethod,
     p_note: input.note,
   });

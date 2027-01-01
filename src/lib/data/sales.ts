@@ -30,6 +30,7 @@ export async function refundSale(
     payload: {
       sale_id: args.p_sale_id,
       notes: args.p_notes ?? null,
+      restore_stock: args.p_restore_stock !== false,
       items: args.p_items.map((line) => {
         const product = tables.sale_items.get(line.sale_item_id)?.product_id;
         return { ...line, ...(typeof product === "string" ? { product_id: product } : {}) };

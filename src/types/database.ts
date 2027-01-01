@@ -344,6 +344,7 @@ export type RefundSaleArgs = {
   p_sale_id: string;
   p_items: RefundSaleItemInput[];
   p_notes?: string | null;
+  p_restore_stock?: boolean;
 };
 
 export type RefundSaleResult = {
@@ -750,6 +751,14 @@ export type Database = {
       record_customer_payment: {
         Args: RecordCustomerPaymentArgs;
         Returns: RecordCustomerPaymentResult;
+      };
+      pay_pos_debt: {
+        Args: { p_debt_id: string; p_amount: number | string };
+        Returns: Json;
+      };
+      reset_pos2_products_stock_returns: {
+        Args: Record<PropertyKey, never>;
+        Returns: Json;
       };
       complete_purchase: {
         Args: CompletePurchaseArgs;

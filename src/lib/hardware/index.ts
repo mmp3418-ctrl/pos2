@@ -22,6 +22,7 @@ export {
   pairPrinter,
   printBarcodeLabel,
   printLargeDocument,
+  printDirectReceipt,
   printThermalReceipt,
   setPrintProfile,
 } from "./printerManager";

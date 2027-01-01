@@ -116,7 +116,7 @@ export function ProductCatalog({
                   <span className="tabular-nums font-medium text-zinc-900">
                     {formatCurrency(product.sale_price_minor, currency, locale)}
                   </span>
-                  <span className={cn("text-xs font-medium", empty || low ? "text-zinc-900" : "text-zinc-600")}>
+                  <span className={cn("rounded-md px-1.5 py-0.5 text-xs font-medium", empty || low ? "border border-zinc-400 text-zinc-900" : "text-zinc-700")}>
                     {empty ? (
                       <>
                         نفد <span className="tabular-nums">{product.stock_qty}</span>

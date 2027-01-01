@@ -119,7 +119,11 @@ export function SalesWorkspace({ store, sales, truncated }: SalesWorkspaceProps)
         return false;
       }
 
-      if (query && !toWesternDigits(sale.invoice_number).toLowerCase().includes(query)) {
+      if (
+        query &&
+        !toWesternDigits(sale.invoice_number).toLowerCase().includes(query) &&
+        !sale.id.toLowerCase().includes(query)
+      ) {
         return false;
       }
 
@@ -335,7 +339,11 @@ export function SalesWorkspace({ store, sales, truncated }: SalesWorkspaceProps)
                     <td className="px-3 py-3">{sale.cashier_name}</td>
                     <td className="px-3 py-3">{sale.customer_name ?? "—"}</td>
                     <td className="px-3 py-3">{getPaymentMethodLabel(sale.payment_method)}</td>
-                    <td className="px-3 py-3">{getSaleStatusLabel(sale.status)}</td>
+                    <td className="px-3 py-3">
+                      <span className="inline-flex rounded-md border border-zinc-400 px-2 py-0.5 text-xs font-medium text-zinc-900">
+                        {getSaleStatusLabel(sale.status)}
+                      </span>
+                    </td>
                     <td className="px-3 py-3 text-end tabular-nums">
                       {formatCurrency(sale.total_minor, liveStore.currency_code, liveStore.locale)}
                     </td>

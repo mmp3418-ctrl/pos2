@@ -79,6 +79,7 @@ export async function fetchSaleDetails(
   const refundIds = refundsResult.error
     ? []
     : (refundsResult.data ?? []).map((refund) => refund.id);
+
   const refundItemsResult =
     refundIds.length > 0
       ? await supabase
@@ -105,6 +106,39 @@ export async function fetchSaleDetails(
         item.sale_item_id,
         (refundedByItemId.get(item.sale_item_id) ?? 0) + qtyToMilli(asNumber(item.qty)),
       );
+    }
+  }
+
+  if (refundsResult.error) {
+    const liveReturns = await (
+      supabase as unknown as {
+        from: (table: string) => {
+          select: (columns: string) => {
+            eq: (column: string, value: string) => Promise<{ data: unknown; error: { code?: string } | null }>;
+          };
+        };
+      }
+    )
+      .from("returns")
+      .select("items")
+      .eq("sale_id", sale.id);
+    if (!liveReturns.error) {
+      for (const row of (Array.isArray(liveReturns.data) ? liveReturns.data : []) as Array<{ items?: unknown }>) {
+        const lines = Array.isArray(row.items) ? row.items : [];
+        for (const line of lines) {
+          if (!line || typeof line !== "object") {
+            continue;
+          }
+          const item = line as { sale_item_id?: unknown; qty?: unknown };
+          if (typeof item.sale_item_id !== "string") {
+            continue;
+          }
+          refundedByItemId.set(
+            item.sale_item_id,
+            (refundedByItemId.get(item.sale_item_id) ?? 0) + qtyToMilli(asNumber(item.qty as string | number)),
+          );
+        }
+      }
     }
   }
 

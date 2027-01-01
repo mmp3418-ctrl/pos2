@@ -606,6 +606,134 @@ async function completeSale(key: string, p: OperationPayloads["sale_complete"], 
   }
 }
 
+async function persistLiveReturn(item: SyncItem, p: OperationPayloads["sale_refund"]): Promise<Fields> {
+  const saleItems =
+    ((await send<Fields[]>(db().from("sale_items").select("id, product_id, qty, unit_price, total").eq("sale_id", p.sale_id).limit(500).abortSignal(deadline()))).data ??
+      (await send<Fields[]>(db().from("sale_items").select("id, product_id, qty, unit_price, line_total").eq("sale_id", p.sale_id).limit(500).abortSignal(deadline()))).data ??
+      []) as Fields[];
+  const sale = await saleRow(p.sale_id).catch(() => null);
+  const refundTotal = p.items.reduce((sum, line) => {
+    const match = saleItems.find((row) => row.id === line.sale_item_id) ?? saleItems.find((row) => row.product_id === line.product_id);
+    const qty = Number(line.qty ?? 0);
+    const price = Number(match?.unit_price ?? 0);
+    return sum + (Number.isFinite(qty) && Number.isFinite(price) ? qty * price : 0);
+  }, 0);
+  const returnsWrite = await send(
+    db()
+      .from("returns")
+      .upsert(
+        {
+          id: item.id,
+          sale_id: p.sale_id,
+          total: refundTotal > 0 ? refundTotal : sale?.total ?? 0,
+          items: p.items,
+          created_at: item.created_at,
+        },
+        { onConflict: "id" },
+      )
+      .abortSignal(deadline()),
+  );
+  if (returnsWrite.error && !isUnavailableTable(returnsWrite)) {
+    console.warn("returns write skipped", returnsWrite.error.code);
+  }
+
+  if (p.restore_stock !== false) {
+    for (const line of p.items) {
+      const match = saleItems.find((row) => row.id === line.sale_item_id) ?? saleItems.find((row) => row.product_id === line.product_id);
+      const productId = line.product_id ?? (typeof match?.product_id === "string" ? match.product_id : null);
+      if (!productId) {
+        continue;
+      }
+      const adjust = await rpc("adjust_stock", {
+        p_product_id: productId,
+        p_qty_delta: line.qty,
+        p_movement_type: "sale_return",
+        p_notes: p.notes,
+      });
+      if (adjust.error && !canTryNext(adjust)) {
+        console.warn("stock restore after return failed", adjust.error.code);
+      }
+    }
+  }
+
+  const soldQty = saleItems.reduce((sum, row) => sum + Number(row.qty ?? 0), 0);
+  const returnedQty = p.items.reduce((sum, line) => sum + Number(line.qty ?? 0), 0);
+  await send(
+    db()
+      .from("sales")
+      .update({ status: soldQty > 0 && returnedQty >= soldQty ? "refunded" : "partial_refund" })
+      .eq("id", p.sale_id)
+      .abortSignal(deadline()),
+  );
+  return { refund_id: item.id, id: item.id };
+}
+
+function isUnavailableTable(response: RemoteResponse): boolean {
+  const code = response.error?.code ?? "";
+  return code === "PGRST205" || code === "42P01" || code === "PGRST204";
+}
+
+async function payOpenDebts(customerId: string, amount: number): Promise<{ applied: number; leftover: number }> {
+  if (!(amount > 0)) {
+    return { applied: 0, leftover: amount };
+  }
+  const listed = await send<Fields[]>(
+    db().from("debts").select("id, remaining_amount, paid_amount, status, created_at").eq("customer_id", customerId).order("created_at").limit(200).abortSignal(deadline()),
+  );
+  if (listed.error) {
+    return { applied: 0, leftover: amount };
+  }
+  let leftover = amount;
+  let applied = 0;
+  for (const debt of listed.data ?? []) {
+    const remaining = Math.max(0, Number(debt.remaining_amount ?? 0) || Math.max(0, Number(debt.total ?? 0) - Number(debt.paid_amount ?? 0)));
+    if (remaining <= 0 || debt.status === "paid") {
+      continue;
+    }
+    const slice = Math.min(leftover, remaining);
+    const paid = await rpc("pay_pos_debt", { p_debt_id: debt.id, p_amount: slice });
+    if (paid.error) {
+      if (canTryNext(paid) && applied === 0) {
+        return { applied: 0, leftover: amount };
+      }
+      throw failure(paid, false);
+    }
+    applied += slice;
+    leftover -= slice;
+    if (leftover <= 0) {
+      break;
+    }
+  }
+  return { applied, leftover };
+}
+
+async function persistCustomerPayment(item: SyncItem, p: OperationPayloads["customer_payment"]): Promise<void> {
+  const paymentWrite = await send(
+    db()
+      .from("payments")
+      .upsert(
+        {
+          id: item.id,
+          customer_id: p.customer_id,
+          amount: p.amount,
+          payment_method: p.payment_method,
+          notes: p.note,
+          created_at: item.created_at,
+        },
+        { onConflict: "id" },
+      )
+      .abortSignal(deadline()),
+  );
+  if (paymentWrite.error && !isUnavailableTable(paymentWrite)) {
+    throw failure(paymentWrite, false);
+  }
+  const customer = await send<Fields>(db().from("customers").select("id, balance").eq("id", p.customer_id).abortSignal(deadline()).maybeSingle());
+  if (!customer.error && customer.data) {
+    const next = Math.max(0, Number(customer.data.balance ?? 0) - Number(p.amount));
+    await send(db().from("customers").update({ balance: next }).eq("id", p.customer_id).abortSignal(deadline()));
+  }
+}
+
 async function refundLines(p: OperationPayloads["sale_refund"]): Promise<Fields[]> {
   const lines = (await must<Fields[]>(db().from("sale_items").select("id, product_id").eq("sale_id", p.sale_id).limit(500).abortSignal(deadline()))) ?? [];
   return p.items.map((item) => {
@@ -741,14 +869,26 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
     }
     case "sale_refund": {
       const p = item.payload;
-      const result = await keyedOperation(keyOf(item), item.kind, p, async () => {
-        const items = await refundLines(p);
-        return [
-          ["refund_sale", { p_sale_id: p.sale_id, p_items: items, p_notes: p.notes }, false],
-          ["refund_sale", { p_sale_id: p.sale_id, p_items: items, p_reason: p.notes }, false],
-        ];
-      });
-      return synced(result, mapping(item.id, result.refund_id));
+      try {
+        const result = await keyedOperation(keyOf(item), item.kind, p, async () => {
+          const items = await refundLines(p);
+          return [
+            ["refund_sale", { p_sale_id: p.sale_id, p_items: items, p_notes: p.notes, p_restore_stock: p.restore_stock !== false }, false],
+            ["refund_sale", { p_sale_id: p.sale_id, p_items: items, p_notes: p.notes }, false],
+            ["refund_sale", { p_sale_id: p.sale_id, p_items: items, p_reason: p.notes }, false],
+          ];
+        });
+        return synced(result, mapping(item.id, result.refund_id));
+      } catch (error) {
+        if (!(error instanceof Stop) || error.outcome.status !== "retry") {
+          throw error;
+        }
+        if (!String(error.outcome.error ?? "").includes(RELOADING)) {
+          throw error;
+        }
+        const result = await persistLiveReturn(item, p);
+        return synced(result, mapping(item.id, result.refund_id ?? result.id));
+      }
     }
     case "customer_create":
       await insertOnce("customers", item.payload.id, { is_active: true, ...item.payload.fields, balance: 0 });
@@ -758,10 +898,23 @@ async function dispatch(item: SyncItem, full: boolean): Promise<Sent> {
       return synced();
     case "customer_payment": {
       const p = item.payload;
-      const result = await keyedOperation(keyOf(item), item.kind, p, async () => [
-        ["record_customer_payment", { p_customer_id: p.customer_id, p_amount: p.amount, p_payment_method: p.payment_method, p_note: p.note }, false],
-      ]);
-      return synced(result, mapping(item.id, result.payment_id));
+      const paid = await payOpenDebts(p.customer_id, Number(p.amount));
+      if (paid.applied > 0 && paid.leftover <= 0) {
+        return synced({ payment_id: item.id, applied: paid.applied });
+      }
+      const payload = paid.applied > 0 ? { ...p, amount: String(paid.leftover) } : p;
+      try {
+        const result = await keyedOperation(keyOf(item), item.kind, payload, async () => [
+          ["record_customer_payment", { p_customer_id: payload.customer_id, p_amount: payload.amount, p_payment_method: payload.payment_method, p_note: payload.note }, false],
+        ]);
+        return synced(result, mapping(item.id, result.payment_id));
+      } catch (error) {
+        if (!(error instanceof Stop) || error.outcome.status !== "retry" || !String(error.outcome.error ?? "").includes(RELOADING)) {
+          throw error;
+        }
+        await persistCustomerPayment(item, payload);
+        return synced({ payment_id: item.id });
+      }
     }
     case "expense_create": {
       const { id, ...fields } = item.payload;

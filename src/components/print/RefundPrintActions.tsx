@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { DocumentPrintPreview, PrintButton, type PrintRequest } from "@/components/print/PrintPreview";
 import { loadProductCodes, loadSaleRefunds, refundFromSale } from "@/lib/data/print-documents";
+import { printRefundDirect } from "@/lib/print/direct-print";
 import { formatCurrency } from "@/lib/format";
 import { buildRefundDocument, type RefundRecord } from "@/lib/print/documents";
 import type { SaleDetails, SalesStore } from "@/lib/sales/types";
@@ -107,20 +108,55 @@ export function LatestRefundPrint({
   const { storeSettings } = useAppSync();
   const withCodes = storeSettings.show_sku_on_receipt;
   const [request, setRequest] = useState<PrintRequest | null>(null);
+  const [fallback, setFallback] = useState<PrintRequest | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    loadSaleRefunds(createClient(), details, store, withCodes)
-      .then((refunds) => {
-        if (!cancelled && refunds?.[0]) {
-          setRequest(refundRequest(refunds[0]));
+    async function printLatest() {
+      try {
+        const refunds = await loadSaleRefunds(createClient(), details, store, withCodes);
+        const refund = refunds?.[0] ?? refundFromSale(details);
+        const printed = await printRefundDirect(refund, store);
+        if (cancelled) {
+          return;
         }
-      })
-      .catch((cause: unknown) => console.warn("refund notice unavailable", cause));
+        if (printed.ok) {
+          onClose();
+          return;
+        }
+        setMessage(printed.message);
+        setFallback(refundRequest(refund));
+      } catch (cause: unknown) {
+        console.warn("refund notice unavailable", cause);
+        if (!cancelled) {
+          onClose();
+        }
+      }
+    }
+    void printLatest();
     return () => {
       cancelled = true;
     };
-  }, [details, store, withCodes]);
+  }, [details, onClose, store, withCodes]);
 
-  return request ? <DocumentPrintPreview request={request} onClose={onClose} /> : null;
+  if (request) {
+    return <DocumentPrintPreview request={request} onClose={onClose} />;
+  }
+
+  if (!fallback) {
+    return null;
+  }
+
+  return (
+    <div className="no-print fixed inset-x-4 bottom-4 z-30 mx-auto flex max-w-lg flex-wrap items-center gap-3 rounded-xl border border-zinc-400 bg-white px-4 py-3 text-zinc-900 shadow-sm">
+      <p className="min-w-40 flex-1 text-sm font-medium">{message ?? "تعذر الإرسال المباشر إلى الطابعة."}</p>
+      <button type="button" className="btn-secondary" onClick={() => setRequest(fallback)}>
+        معاينة / طباعة يدوية
+      </button>
+      <button type="button" className="btn-ghost" onClick={onClose}>
+        إغلاق
+      </button>
+    </div>
+  );
 }

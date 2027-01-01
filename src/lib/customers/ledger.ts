@@ -1,5 +1,6 @@
 import type { AppDb } from "@/lib/data/db";
 import { getCurrencyScale, majorToMinor } from "@/lib/money";
+import { paidOrTotal, remainingBalance } from "@/lib/sales/balance";
 import { isMissingColumn } from "@/lib/sales/schema";
 import { createClient } from "@/lib/supabase/client";
 
@@ -24,9 +25,10 @@ function asNumber(value: string | number | null | undefined): number {
 
 type SaleQueryRow = {
   id: string;
-  invoice_number: string;
+  invoice_number?: string | null;
+  idempotency_key?: string | null;
   total: string | number;
-  paid_amount: string | number;
+  paid_amount?: string | number | null;
   remaining_amount?: string | number | null;
   payment_method: CustomerSaleRow["payment_method"];
   status: CustomerSaleRow["status"];
@@ -60,7 +62,10 @@ export async function fetchCustomerLedger(
     .limit(50);
 
   const fallbackSales =
-    canonicalSales.error && isMissingColumn(canonicalSales.error, "remaining_amount")
+    canonicalSales.error &&
+    (isMissingColumn(canonicalSales.error, "remaining_amount") ||
+      isMissingColumn(canonicalSales.error, "paid_amount") ||
+      isMissingColumn(canonicalSales.error, "invoice_number"))
       ? await supabase
           .from("sales")
           .select(
@@ -71,7 +76,19 @@ export async function fetchCustomerLedger(
           .limit(50)
       : null;
 
-  const salesResult = fallbackSales ?? canonicalSales;
+  const compactSales =
+    fallbackSales?.error &&
+    (isMissingColumn(fallbackSales.error, "invoice_number") ||
+      isMissingColumn(fallbackSales.error, "paid_amount"))
+      ? await supabase
+          .from("sales")
+          .select("id, total, payment_method, status, created_at, idempotency_key")
+          .eq("customer_id", customerId)
+          .order("created_at", { ascending: false })
+          .limit(50)
+      : null;
+
+  const salesResult = compactSales ?? fallbackSales ?? canonicalSales;
   if (salesResult.error) {
     throw new Error("تعذر تحميل فواتير العميل.");
   }
@@ -84,16 +101,24 @@ export async function fetchCustomerLedger(
 
   return {
     sales: salesRows.map((sale) => {
-      const totalMinor = majorToMinor(asNumber(sale.total), scale);
-      const paidMinor = majorToMinor(asNumber(sale.paid_amount), scale);
-      const remainingMinor =
+      const total = asNumber(sale.total);
+      const paid =
+        sale.paid_amount === undefined || sale.paid_amount === null || sale.paid_amount === ""
+          ? sale.payment_method === "credit"
+            ? 0
+            : paidOrTotal(undefined, sale.total)
+          : paidOrTotal(sale.paid_amount, sale.total);
+      const remaining =
         sale.remaining_amount === undefined || sale.remaining_amount === null
-          ? Math.max(0, totalMinor - paidMinor)
-          : majorToMinor(asNumber(sale.remaining_amount), scale);
+          ? remainingBalance(total, paid)
+          : asNumber(sale.remaining_amount);
+      const totalMinor = majorToMinor(total, scale);
+      const paidMinor = majorToMinor(paid, scale);
+      const remainingMinor = majorToMinor(remaining, scale);
 
       return {
         id: sale.id,
-        invoice_number: sale.invoice_number,
+        invoice_number: sale.invoice_number || (sale.idempotency_key ? `محلي-${sale.idempotency_key.slice(0, 8)}` : sale.id),
         total_minor: totalMinor,
         paid_minor: paidMinor,
         remaining_minor: remainingMinor,

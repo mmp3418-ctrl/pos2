@@ -107,6 +107,16 @@ test("refunds restore stock and cannot exceed what was sold", () => {
   rejects(() => run(tables, refund(1)));
 });
 
+test("a refund can skip restoring stock", () => {
+  const tables = seed();
+  run(tables, sale("sale1", 2, "20"));
+  const before = stock(tables);
+  const line = [...tables.sale_items.keys()][0];
+  run(tables, { kind: "sale_refund", payload: { sale_id: "sale1", items: [{ sale_item_id: line, qty: 1 }], notes: null, restore_stock: false } }, admin, "r-skip");
+  assert.equal(stock(tables), before);
+  assert.equal(tables.sale_refunds.get("r-skip")?.total, "10.000");
+});
+
 test("debt collection is bounded by the balance", () => {
   const tables = seed();
   const pay = (amount: string): Operation => ({ kind: "customer_payment", payload: { customer_id: "c1", amount, payment_method: "cash", note: null } });

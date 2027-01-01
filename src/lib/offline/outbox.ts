@@ -4,7 +4,7 @@ import { deadline, isTransient, isUnavailableRpc, observe, type RemoteResponse }
 import { beginTx, canUseIdb, OFFLINE_STORES } from "@/lib/offline-db";
 import { createSyncClient } from "@/lib/supabase/client";
 
-export type OutboxKind = "cash_drawer_open" | "sale_cancel";
+export type OutboxKind = "cash_drawer_open" | "sale_cancel" | "pay_pos_debt" | "customer_payment";
 
 export type OutboxRecord = {
   id: string;
@@ -85,6 +85,22 @@ async function sendRecord(record: OutboxRecord): Promise<boolean> {
   }
   if (record.kind === "sale_cancel") {
     const response = await call("cancel_sale_atomic", { p_sale_id: record.payload.sale_id ?? null });
+    return !response.error;
+  }
+  if (record.kind === "pay_pos_debt") {
+    const response = await call("pay_pos_debt", {
+      p_debt_id: record.payload.debt_id ?? null,
+      p_amount: record.payload.amount ?? null,
+    });
+    return !response.error;
+  }
+  if (record.kind === "customer_payment") {
+    const response = await call("record_customer_payment", {
+      p_customer_id: record.payload.customer_id ?? null,
+      p_amount: record.payload.amount ?? null,
+      p_payment_method: record.payload.payment_method ?? "cash",
+      p_note: record.payload.note ?? null,
+    });
     return !response.error;
   }
   return false;

@@ -31,6 +31,7 @@ export function RefundModal({
 }: RefundModalProps) {
   const [qtyByItem, setQtyByItem] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState("");
+  const [restoreStock, setRestoreStock] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
@@ -123,6 +124,7 @@ export function RefundModal({
       p_sale_id: details.sale.id,
       p_items: payload,
       p_notes: notes.trim() || null,
+      p_restore_stock: restoreStock,
     });
 
     setPending(false);
@@ -148,7 +150,7 @@ export function RefundModal({
       ) : (
         <form className="space-y-4" onSubmit={handleSubmit} noValidate>
           <p className="text-sm text-muted">
-            أدخل كمية الإرجاع لكل صنف، أو أرجع المتبقي بالكامل. المخزون يُعاد بعد التأكيد.
+            أدخل كمية الإرجاع لكل صنف، أو أرجع المتبقي بالكامل. يمكن إعادة المخزون بعد التأكيد.
           </p>
 
           <div className="space-y-3">
@@ -185,6 +187,15 @@ export function RefundModal({
               </label>
             ))}
           </div>
+
+          <label className="flex min-h-11 items-center gap-3 text-sm">
+            <input
+              type="checkbox"
+              checked={restoreStock}
+              onChange={(event) => setRestoreStock(event.target.checked)}
+            />
+            <span className="font-medium">إعادة الكمية المرتجعة إلى المخزون</span>
+          </label>
 
           <label className="block space-y-2 text-sm">
             <span className="font-medium">ملاحظة المرتجع</span>

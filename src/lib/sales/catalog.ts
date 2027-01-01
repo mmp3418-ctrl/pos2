@@ -1,7 +1,9 @@
 import type { AppDb } from "@/lib/data/db";
 import { loadStoreSettings } from "@/lib/data/settings";
 import { getCurrencyScale, majorToMinor } from "@/lib/money";
+import { createSyncClient } from "@/lib/supabase/client";
 
+import { paidOrTotal, remainingBalance } from "./balance";
 import { isMissingColumn, isMissingRelation } from "./schema";
 import { getSaleDisplayStatus } from "./status";
 import type { SaleListRow, SalesStore } from "./types";
@@ -20,19 +22,37 @@ function asNumber(value: string | number | null | undefined): number {
 
 type SaleQueryRow = {
   id: string;
-  invoice_number: string;
+  invoice_number?: string | null;
   customer_id: string | null;
   cashier_id?: string | null;
   created_by?: string | null;
   subtotal: string | number;
   discount: string | number;
   total: string | number;
-  paid_amount: string | number;
+  paid_amount?: string | number | null;
   remaining_amount?: string | number | null;
+  idempotency_key?: string | null;
   payment_method: SaleListRow["payment_method"];
   status: SaleListRow["status"];
   created_at: string;
 };
+
+function invoiceNumberOf(sale: SaleQueryRow): string {
+  if (sale.invoice_number) {
+    return sale.invoice_number;
+  }
+  if (sale.idempotency_key) {
+    return `محلي-${sale.idempotency_key.slice(0, 8)}`;
+  }
+  return sale.id;
+}
+
+function paidAmountOf(sale: SaleQueryRow): number {
+  if (sale.paid_amount === undefined || sale.paid_amount === null || sale.paid_amount === "") {
+    return sale.payment_method === "credit" ? 0 : asNumber(sale.total);
+  }
+  return paidOrTotal(sale.paid_amount, sale.total);
+}
 
 export async function loadSalesModule(supabase: AppDb): Promise<{
   store: SalesStore;
@@ -50,20 +70,34 @@ export async function loadSalesModule(supabase: AppDb): Promise<{
     .order("created_at", { ascending: false })
     .limit(1000);
 
-  const fallbackSales =
+  const narrower =
     canonicalSales.error &&
     (isMissingColumn(canonicalSales.error, "cashier_id") ||
-      isMissingColumn(canonicalSales.error, "remaining_amount"))
+      isMissingColumn(canonicalSales.error, "remaining_amount") ||
+      isMissingColumn(canonicalSales.error, "paid_amount") ||
+      isMissingColumn(canonicalSales.error, "invoice_number"));
+  const fallbackSales = narrower
+    ? await supabase
+        .from("sales")
+        .select(
+          "id, invoice_number, customer_id, created_by, subtotal, discount, total, paid_amount, payment_method, status, created_at",
+        )
+        .order("created_at", { ascending: false })
+        .limit(1000)
+    : null;
+  const compactSales =
+    fallbackSales?.error &&
+    (isMissingColumn(fallbackSales.error, "invoice_number") ||
+      isMissingColumn(fallbackSales.error, "paid_amount") ||
+      isMissingColumn(fallbackSales.error, "created_by"))
       ? await supabase
           .from("sales")
-          .select(
-            "id, invoice_number, customer_id, created_by, subtotal, discount, total, paid_amount, payment_method, status, created_at",
-          )
+          .select("id, customer_id, subtotal, discount, total, payment_method, status, created_at, idempotency_key")
           .order("created_at", { ascending: false })
           .limit(1000)
       : null;
 
-  const salesResult = fallbackSales ?? canonicalSales;
+  const salesResult = compactSales ?? fallbackSales ?? canonicalSales;
 
   if (salesResult.error) {
     throw new Error("تعذر تحميل سجل المبيعات.");
@@ -82,7 +116,7 @@ export async function loadSalesModule(supabase: AppDb): Promise<{
   ];
   const saleIds = sales.map((sale) => sale.id);
 
-  const [customersResult, cashiersResult, refundsResult] = await Promise.all([
+  const [customersResult, cashiersResult, refundsResult, returnsResult] = await Promise.all([
     customerIds.length > 0
       ? supabase.from("customers").select("id, name").in("id", customerIds)
       : Promise.resolve({ data: [], error: null }),
@@ -91,6 +125,9 @@ export async function loadSalesModule(supabase: AppDb): Promise<{
       : Promise.resolve({ data: [], error: null }),
     saleIds.length > 0
       ? supabase.from("sale_refunds").select("sale_id, total").in("sale_id", saleIds)
+      : Promise.resolve({ data: [], error: null }),
+    saleIds.length > 0
+      ? createSyncClient().from("returns").select("sale_id, total").in("sale_id", saleIds)
       : Promise.resolve({ data: [], error: null }),
   ]);
 
@@ -105,15 +142,19 @@ export async function loadSalesModule(supabase: AppDb): Promise<{
   );
   const refundedBySaleId = new Map<string, number>();
 
-  if (!refundsResult.error || isMissingRelation(refundsResult.error, "sale_refunds")) {
-    if (!refundsResult.error) {
-      for (const refund of refundsResult.data ?? []) {
-        refundedBySaleId.set(
-          refund.sale_id,
-          (refundedBySaleId.get(refund.sale_id) ?? 0) + asNumber(refund.total),
-        );
-      }
+  const refundRows = !refundsResult.error
+    ? refundsResult.data ?? []
+    : isMissingRelation(refundsResult.error, "sale_refunds") && !returnsResult.error
+      ? returnsResult.data ?? []
+      : [];
+  for (const refund of refundRows) {
+    if (!refund.sale_id) {
+      continue;
     }
+    refundedBySaleId.set(
+      refund.sale_id,
+      (refundedBySaleId.get(refund.sale_id) ?? 0) + asNumber(refund.total),
+    );
   }
 
   const currency = storeRow?.currency_code ?? "LYD";
@@ -135,15 +176,15 @@ export async function loadSalesModule(supabase: AppDb): Promise<{
     sales: sales.map((sale) => {
       const cashierId = sale.cashier_id ?? sale.created_by ?? "";
       const total = asNumber(sale.total);
-      const paid = asNumber(sale.paid_amount);
+      const paid = paidAmountOf(sale);
       const remaining =
         sale.remaining_amount === undefined || sale.remaining_amount === null
-          ? Math.max(0, total - paid)
+          ? remainingBalance(total, paid)
           : asNumber(sale.remaining_amount);
 
       return {
         id: sale.id,
-        invoice_number: sale.invoice_number,
+        invoice_number: invoiceNumberOf(sale),
         customer_id: sale.customer_id,
         cashier_id: cashierId,
         customer_name: sale.customer_id ? (customerNameById[sale.customer_id] ?? null) : null,

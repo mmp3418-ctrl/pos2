@@ -26,6 +26,8 @@ import { includedTaxMinor, roundingAdjustmentMinor } from "@/lib/pricing";
 import { effectiveTaxRate } from "@/lib/settings/options";
 import { computeCartTotals, sumCartSubtotal } from "@/lib/pos/cart-math";
 import { checkoutSale, completeSaleInstant, loadPosCatalog } from "@/lib/data/pos";
+import { printSaleDirect } from "@/lib/print/direct-print";
+import { rankProductMatches } from "@/lib/products/search";
 import { isOnline } from "@/lib/offline/connectivity";
 import { newId } from "@/lib/offline/engine";
 import { snapshotFromStore } from "@/lib/data/invoice-snapshot";
@@ -161,6 +163,7 @@ export function PosWorkspace({
   const [receipt, setReceipt] = useState<CompletedReceipt | null>(null);
   const [lastReceiptReady, setLastReceiptReady] = useState(false);
   const [reprintLast, setReprintLast] = useState(false);
+  const [printFallback, setPrintFallback] = useState<CompletedReceipt | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const [hardwareMessage, setHardwareMessage] = useState<string | null>(null);
@@ -231,28 +234,8 @@ export function PosWorkspace({
   const taxRate = effectiveTaxRate(storeSettings);
 
   const filteredProducts = useMemo(() => {
-    const query = search.trim();
-    const normalizedQuery = normalizeBarcodeInput(query);
-
-    return products.filter((product) => {
-      if (categoryId !== "all" && product.category_id !== categoryId) {
-        return false;
-      }
-
-      if (!query) {
-        return true;
-      }
-
-      const nameMatch = product.name.toLowerCase().includes(query.toLowerCase());
-      const barcodeMatch = product.barcode
-        ? normalizeBarcodeInput(product.barcode).includes(normalizedQuery)
-        : false;
-      const skuMatch = product.sku
-        ? normalizeBarcodeInput(product.sku).includes(normalizedQuery)
-        : false;
-
-      return nameMatch || barcodeMatch || skuMatch;
-    });
+    const inCategory = categoryId === "all" ? products : products.filter((product) => product.category_id === categoryId);
+    return rankProductMatches(inCategory, search);
   }, [categoryId, products, search]);
 
   const workspaceDisabled = !shiftReady || !shift || Boolean(receipt);
@@ -572,6 +555,21 @@ export function PosWorkspace({
       pending_sync: true,
     };
 
+    async function finishCompletedSale(completed: CompletedReceipt) {
+      saveLastReceipt({ receipt: completed, store: liveStore });
+      setLastReceiptReady(true);
+      setPrintFallback(null);
+      if (storeSettings.auto_print_receipt) {
+        const printed = await printSaleDirect(completed, liveStore);
+        if (!printed.ok) {
+          setHardwareMessage(printed.message);
+          setPrintFallback(completed);
+        } else {
+          setHardwareMessage(printed.message);
+        }
+      }
+    }
+
     async function queueLocalSale(message: string | null) {
       const queued = await enqueueOfflineSale({
         id: idempotencyKey,
@@ -594,9 +592,6 @@ export function PosWorkspace({
         return;
       }
 
-      setReceipt(localReceipt);
-      saveLastReceipt({ receipt: localReceipt, store: liveStore });
-      setLastReceiptReady(true);
       setProducts((current) =>
         current.map((product) => {
           const sold = items.find((item) => item.product_id === product.id);
@@ -607,6 +602,7 @@ export function PosWorkspace({
         openDrawer();
       }
       resetSaleFields();
+      await finishCompletedSale(localReceipt);
     }
 
     try {
@@ -659,10 +655,7 @@ export function PosWorkspace({
               ...(local.pending ? { pending_sync: true } : {}),
             }
           : localReceipt;
-        setReceipt(completed);
         setReprintLast(false);
-        saveLastReceipt({ receipt: completed, store: liveStore });
-        setLastReceiptReady(true);
         setProducts((current) =>
           current.map((product) => {
             const sold = items.find((item) => item.product_id === product.id);
@@ -673,6 +666,7 @@ export function PosWorkspace({
           openDrawer();
         }
         resetSaleFields();
+        await finishCompletedSale(completed);
         await refreshCatalog();
         return;
       }
@@ -705,16 +699,14 @@ export function PosWorkspace({
         store_snapshot: identitySnapshot,
         ...(local?.pending ? { pending_sync: true } : {}),
       };
-      setReceipt(completed);
       setReprintLast(false);
-      saveLastReceipt({ receipt: completed, store: liveStore });
-      setLastReceiptReady(true);
 
       if (openDrawerAfter) {
         openDrawer();
       }
 
       resetSaleFields();
+      await finishCompletedSale(completed);
       await refreshCatalog();
     } catch (checkoutFailure: unknown) {
       const message =
@@ -852,7 +844,7 @@ export function PosWorkspace({
           action={
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
               {hardwareMessage ? (
-                <p role="status" className="text-sm text-zinc-500">
+                <p role="status" className="text-sm font-medium text-zinc-900">
                   {hardwareMessage}
                 </p>
               ) : null}
@@ -891,6 +883,24 @@ export function PosWorkspace({
           <p role="alert" className="text-sm font-medium text-zinc-900">
             {shiftSyncError}
           </p>
+        ) : null}
+        {printFallback ? (
+          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-300 bg-white px-4 py-3">
+            <p className="min-w-40 flex-1 text-sm font-medium text-zinc-900">
+              تعذر الإرسال المباشر إلى الطابعة. يمكن فتح المعاينة يدويًا.
+            </p>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setReceipt(printFallback);
+                setReprintLast(true);
+                setPrintFallback(null);
+              }}
+            >
+              معاينة / طباعة يدوية
+            </button>
+          </div>
         ) : null}
 
         <div className="grid min-h-0 min-w-0 flex-1 gap-4 overflow-x-clip lg:grid-cols-[minmax(0,1fr)_minmax(20rem,26rem)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_minmax(22rem,32rem)]">
@@ -976,7 +986,7 @@ export function PosWorkspace({
         <ThermalReceipt
           store={liveStore}
           receipt={receipt}
-          autoPrint={storeSettings.auto_print_receipt || reprintLast}
+          autoPrint={false}
           secondaryLabel={reprintLast ? "إغلاق المعاينة" : "بيع جديد"}
           onNewSale={() => {
             setReceipt(null);

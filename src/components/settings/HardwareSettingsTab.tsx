@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Archive,
   FileText,
@@ -22,6 +22,7 @@ import {
   pairHardwareRole,
 } from "@/lib/hardware/pairing";
 import { persistHardwareConfig } from "@/lib/hardware/persist";
+import { isPrintBridgeUrl, loadPrintBridgeUrl, savePrintBridgeUrl } from "@/lib/hardware/print-bridge";
 import { printBarcodeLabel, printLargeDocument, printThermalReceipt } from "@/lib/hardware/printerManager";
 import { simulateBarcodeScan } from "@/lib/hardware/barcodeScanner";
 import {
@@ -61,8 +62,14 @@ export function HardwareSettingsTab() {
   const { registry, capabilities, refresh } = useHardware();
   const [message, setMessage] = useState<string | null>(null);
   const [pendingRole, setPendingRole] = useState<HardwareRole | null>(null);
+  const [bridgeUrl, setBridgeUrl] = useState("");
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
   const badges = capabilityBadges(capabilities);
   const log = loadHardwareLog();
+
+  useEffect(() => {
+    setBridgeUrl(loadPrintBridgeUrl());
+  }, []);
 
   async function handlePair(role: HardwareRole) {
     setPendingRole(role);
@@ -208,6 +215,43 @@ export function HardwareSettingsTab() {
             <SettingsFeedback success={message} />
           </div>
         ) : null}
+      </SettingsSection>
+
+      <SettingsSection
+        title="جسر الطباعة المباشر"
+        description="عنوان وكيل الطباعة المحلي على هذا الجهاز. بعد البيع يُرسل الإيصال إليه دون فتح معاينة المتصفح."
+      >
+        <label className="block space-y-2 text-sm">
+          <span className="font-medium">رابط جسر الطباعة</span>
+          <input
+            dir="ltr"
+            value={bridgeUrl}
+            placeholder="http://127.0.0.1:9100/print"
+            onChange={(event) => {
+              setBridgeUrl(event.target.value);
+              setBridgeError(null);
+            }}
+            className="app-field"
+          />
+        </label>
+        {bridgeError ? <SettingsFeedback error={bridgeError} /> : null}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              const next = bridgeUrl.trim();
+              if (next && !isPrintBridgeUrl(next)) {
+                setBridgeError("أدخل رابطًا يبدأ بـ http أو https.");
+                return;
+              }
+              setBridgeUrl(savePrintBridgeUrl(next));
+              setMessage(next ? "تم حفظ رابط جسر الطباعة." : "تم مسح رابط جسر الطباعة.");
+            }}
+          >
+            حفظ رابط الطباعة
+          </button>
+        </div>
       </SettingsSection>
 
       <div className="grid items-start gap-6 lg:grid-cols-2">

@@ -31,7 +31,7 @@ export type OperationPayloads = {
     store_snapshot: Fields | null;
     created_at: string;
   };
-  sale_refund: { sale_id: string; items: RefundLine[]; notes: string | null };
+  sale_refund: { sale_id: string; items: RefundLine[]; notes: string | null; restore_stock?: boolean };
   customer_create: { id: string; fields: Fields };
   customer_update: { id: string; fields: Fields };
   customer_payment: { customer_id: string; amount: string; payment_method: string; note: string | null };
@@ -384,7 +384,7 @@ function planRefund(log: EffectLog, ctx: PlanContext, p: OperationPayloads["sale
       line_total: decimal(total),
       created_at: ctx.now,
     });
-    if (log.get("products", item.product_id)) {
+    if (p.restore_stock !== false && log.get("products", item.product_id)) {
       moveStock(log, ctx, String(item.product_id), qty, "sale_return", {
         type: "sale_refund",
         id: ctx.id,
